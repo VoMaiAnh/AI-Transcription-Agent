@@ -22,6 +22,7 @@ from app.services.tts_service import (
     normalize_language_code as normalize_tts_language_code,
     synthesize_audio,
 )
+from app.concurrency import heavy_job
 from app.storage import get_storage, keys
 from app.storage.workspace import workspace
 
@@ -210,6 +211,7 @@ def _load_translation_model(model_name: Optional[str] = None) -> TranslationRunt
     return TRANSLATION_MODEL_CACHE[selected_model]
 
 
+@heavy_job()
 def _translate_texts(
     texts: list[str],
     source_language: str,
@@ -410,6 +412,7 @@ def _fit_audio_to_duration(audio: AudioSegment, target_ms: int) -> AudioSegment:
     return audio
 
 
+@heavy_job()
 def generate_translation_tts_audio(
     transcription_id: str,
     transcription: dict[str, Any],

@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     # lives here.
     WORK_DIR: Optional[Path] = None
 
+    # How many CPU-heavy jobs (transcription, translation, TTS, FFmpeg renders)
+    # may run at the same time. Others wait their turn. Raise it only on
+    # machines with enough cores, RAM or GPU memory.
+    MAX_CONCURRENT_JOBS: int = 1
+
     # CORS settings
     CORS_ORIGINS: list[str] = ["*"]
     CORS_ALLOW_CREDENTIALS: bool = True

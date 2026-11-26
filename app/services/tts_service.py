@@ -10,7 +10,9 @@ from typing import Any, Optional, TypedDict, cast
 
 import numpy as np
 import scipy.io.wavfile as wavfile
+from fastapi.concurrency import run_in_threadpool
 
+from app.concurrency import heavy_job
 from app.models.tts import (
     TTSCacheEntry,
     TTSModelInfo,
@@ -327,7 +329,6 @@ def synthesize_audio(
     """
     from fastapi import HTTPException
 
-    model_data = load_tts_model(model_name or DEFAULT_TTS_MODEL)
     normalized_language = (
         normalize_language_code(language) if language else detect_language(text)
     )
@@ -336,13 +337,15 @@ def synthesize_audio(
         normalized_voice = DEFAULT_TTS_VOICE
 
     try:
-        audio_array, sample_rate, duration = _synthesize_with_supertonic(
-            model=model_data["model"],
-            text=text,
-            voice=normalized_voice,
-            language=normalized_language,
-            speed=speed,
-        )
+        with heavy_job():
+            model_data = load_tts_model(model_name or DEFAULT_TTS_MODEL)
+            audio_array, sample_rate, duration = _synthesize_with_supertonic(
+                model=model_data["model"],
+                text=text,
+                voice=normalized_voice,
+                language=normalized_language,
+                speed=speed,
+            )
 
         if audio_array.size == 0:
             raise HTTPException(
@@ -477,7 +480,34 @@ async def process_tts(
     if not is_voice_compatible(model, normalized_voice):
         normalized_voice = DEFAULT_TTS_VOICE
 
+    # Synthesis, file conversion, storage and database calls all block, so
+    # they run in a worker thread (bug C2).
+    return await run_in_threadpool(
+        _synthesize_and_store,
+        text=normalized_text,
+        model=model,
+        voice=normalized_voice,
+        speed=speed,
+        pitch=pitch,
+        language=normalized_language,
+        instruction=instruction,
+        output_format=output_format,
+    )
+
+
+def _synthesize_and_store(
+    text: str,
+    model: str,
+    voice: str,
+    speed: float,
+    pitch: float,
+    language: str,
+    instruction: Optional[str],
+    output_format: str,
+) -> tuple[str, bytes, float, int]:
+    """Synthesize, store the audio and save the history entry. Blocking."""
     tts_id = str(uuid.uuid4())
+    normalized_text, normalized_voice, normalized_language = text, voice, language
 
     audio_data, sample_rate, duration = synthesize_audio(
         text=normalized_text,

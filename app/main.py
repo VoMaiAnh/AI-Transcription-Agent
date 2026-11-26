@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,9 +32,9 @@ logger = logging.getLogger("syncra")
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Create database tables and check storage before serving requests."""
-    init_db()
+    await run_in_threadpool(init_db)
     storage = get_storage()
-    if not storage.check():
+    if not await run_in_threadpool(storage.check):
         logger.warning(
             "Storage backend '%s' is not reachable. Check the Garage container "
             "and the S3_* settings in .env (see docs/IMPROVEMENT_PLAN.md).",

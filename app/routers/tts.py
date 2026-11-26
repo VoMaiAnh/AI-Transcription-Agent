@@ -128,8 +128,10 @@ async def synthesize_tts(
     )
 
 
+# Database and storage calls block, so these routes are plain `def` functions
+# that FastAPI runs in its thread pool (bug C2).
 @router.get("/result/{tts_id}")
-async def get_tts_result(tts_id: str) -> Any:
+def get_tts_result(tts_id: str) -> Any:
     """Get TTS result metadata by ID"""
     entry = tts_cache.get(tts_id)
     if entry is None:
@@ -139,7 +141,7 @@ async def get_tts_result(tts_id: str) -> Any:
 
 
 @router.delete("/result/{tts_id}")
-async def delete_tts_result(tts_id: str) -> dict[str, str]:
+def delete_tts_result(tts_id: str) -> dict[str, str]:
     """Delete a TTS result and its stored audio file"""
     try:
         delete_tts_record(tts_id)
@@ -149,7 +151,7 @@ async def delete_tts_result(tts_id: str) -> dict[str, str]:
 
 
 @router.get("/list")
-async def list_tts_results() -> dict[str, Any]:
+def list_tts_results() -> dict[str, Any]:
     """List all TTS results, newest first"""
     results = [entry.model_dump() for entry in tts_cache.all()]
     return {"results": results, "total": len(results)}

@@ -10,8 +10,10 @@ from typing import Any, Literal, Optional, TypedDict
 
 import torch
 import whisper
+from fastapi.concurrency import run_in_threadpool
 from pydub import AudioSegment
 
+from app.concurrency import heavy_job
 from app.config import settings
 from app.models.transcription import (
     TranscriptionResult,
@@ -322,7 +324,8 @@ async def save_upload_file(file: Any, destination: Path) -> int:
                     detail=f"File too large. Maximum size is {max_mb:.0f} MB.",
                 )
 
-            output.write(chunk)
+            # Disk writes can stall on slow drives; keep them off the event loop.
+            await run_in_threadpool(output.write, chunk)
 
     if total_size == 0:
         safe_remove_file(str(destination))
@@ -426,66 +429,98 @@ async def process_transcription(
             raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
 
     transcription_id = str(uuid.uuid4())
-    is_video = file_extension in ALLOWED_VIDEO_EXTENSIONS
-    source_key = keys.source_key(transcription_id, safe_filename)
-    storage = get_storage()
-    uploaded = False
 
     try:
         with workspace("transcribe-") as work:
             file_path = work / safe_filename
             saved_size = await save_upload_file(file, file_path)
-            audio_path = _prepare_audio(file_path, file_extension, is_video)
-
-            start_time = datetime.now()
-            if model_type == "parakeet":
-                result = transcribe_with_parakeet(
-                    audio_path, language=language, model_name=model
-                )
-            else:
-                result = transcribe_with_whisper(
-                    audio_path, language=language, model_size=model, task=task
-                )
-            time_taken = (datetime.now() - start_time).total_seconds()
-
-            # Keep the original for later subtitle embedding and dubbing.
-            storage.put_file(
-                source_key, file_path, content_type=guess_media_type(safe_filename)
+            # Everything after the upload blocks (audio conversion, the model,
+            # storage and database calls), so it runs in a worker thread and
+            # the event loop keeps serving other requests (bug C2).
+            transcription_data = await run_in_threadpool(
+                _transcribe_saved_upload,
+                transcription_id=transcription_id,
+                file_path=file_path,
+                safe_filename=safe_filename,
+                saved_size=saved_size,
+                language=language,
+                model=model,
+                model_type=model_type,
+                task=task,
             )
-            uploaded = True
-
-        transcription_data: dict[str, Any] = {
-            "id": transcription_id,
-            "filename": safe_filename,
-            "result": {
-                "text": result.text,
-                "language": result.language,
-                "segments": [
-                    {"id": s.id, "start": s.start, "end": s.end, "text": s.text}
-                    for s in result.segments
-                ],
-                "model_type": result.model_type,
-            },
-            "created_at": datetime.now().isoformat(),
-            "is_video": is_video,
-            "source_path": source_key,
-            "source_size": saved_size,
-            "subtitle_paths": {},
-            "media_paths": {},
-            "translations": {},
-            "model_used": model,
-            "model_type": model_type,
-            "time_taken": round(time_taken, 2),
-        }
-        save_transcription(transcription_data)
-
         return transcription_id, transcription_data, []
 
     except HTTPException:
-        if uploaded:
-            storage.delete(source_key)
         raise
     except Exception as e:
-        if uploaded:
-            storage.delete(source_key)
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
+
+
+def _transcribe_saved_upload(
+    transcription_id: str,
+    file_path: Path,
+    safe_filename: str,
+    saved_size: int,
+    language: Optional[str],
+    model: str,
+    model_type: ModelType,
+    task: str,
+) -> dict[str, Any]:
+    """
+    Run the model on a saved upload, store the source and save the record.
+
+    Blocking; call it from a worker thread. If saving fails after the source
+    was stored, the stored source is removed again.
+    """
+    file_extension = file_path.suffix.lower()
+    is_video = file_extension in ALLOWED_VIDEO_EXTENSIONS
+    source_key = keys.source_key(transcription_id, safe_filename)
+    storage = get_storage()
+
+    with heavy_job():
+        audio_path = _prepare_audio(file_path, file_extension, is_video)
+        start_time = datetime.now()
+        if model_type == "parakeet":
+            result = transcribe_with_parakeet(
+                audio_path, language=language, model_name=model
+            )
+        else:
+            result = transcribe_with_whisper(
+                audio_path, language=language, model_size=model, task=task
+            )
+        time_taken = (datetime.now() - start_time).total_seconds()
+
+    transcription_data: dict[str, Any] = {
+        "id": transcription_id,
+        "filename": safe_filename,
+        "result": {
+            "text": result.text,
+            "language": result.language,
+            "segments": [
+                {"id": s.id, "start": s.start, "end": s.end, "text": s.text}
+                for s in result.segments
+            ],
+            "model_type": result.model_type,
+        },
+        "created_at": datetime.now().isoformat(),
+        "is_video": is_video,
+        "source_path": source_key,
+        "source_size": saved_size,
+        "subtitle_paths": {},
+        "media_paths": {},
+        "translations": {},
+        "model_used": model,
+        "model_type": model_type,
+        "time_taken": round(time_taken, 2),
+    }
+
+    # Keep the original for later subtitle embedding and dubbing.
+    storage.put_file(
+        source_key, file_path, content_type=guess_media_type(safe_filename)
+    )
+    try:
+        save_transcription(transcription_data)
+    except Exception:
+        storage.delete(source_key)
+        raise
+    return transcription_data

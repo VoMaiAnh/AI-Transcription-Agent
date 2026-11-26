@@ -20,6 +20,7 @@ from app.models.transcription import (
     STTModelsResponse,
     TranslationModelsResponse,
 )
+from app.concurrency import project_lock
 from app.records import (
     delete_transcription_record,
     save_transcription,
@@ -164,14 +165,20 @@ async def transcribe(
     }
 
 
+# Routes below are plain `def` functions: they call the database, object
+# storage, models or FFmpeg, which all block. FastAPI runs `def` routes in its
+# thread pool, so the event loop stays responsive (bug C2). Routes that change
+# a record hold `project_lock` for the whole read-modify-save sequence.
+
+
 @router.get("/transcription/{transcription_id}")
-async def get_transcription(transcription_id: str) -> dict[str, Any]:
+def get_transcription(transcription_id: str) -> dict[str, Any]:
     """Get transcription result by ID"""
     return _get_transcription_or_404(transcription_id)
 
 
 @router.get("/transcription/{transcription_id}/source")
-async def get_transcription_source(transcription_id: str, request: Request) -> Response:
+def get_transcription_source(transcription_id: str, request: Request) -> Response:
     """Stream the retained source media for a transcription."""
     transcription = _get_transcription_or_404(transcription_id)
     source_key = transcription.get("source_path")
@@ -184,7 +191,7 @@ async def get_transcription_source(transcription_id: str, request: Request) -> R
 
 
 @router.get("/transcription/{transcription_id}/media/{media_key}")
-async def get_transcription_media(
+def get_transcription_media(
     transcription_id: str, media_key: str, request: Request
 ) -> Response:
     """Stream a rendered media artifact, such as subtitled or dubbed video."""
@@ -199,7 +206,7 @@ async def get_transcription_media(
 
 
 @router.post("/transcription/{transcription_id}/translate")
-async def translate_transcription_route(
+def translate_transcription_route(
     transcription_id: str,
     source_language: Optional[str] = Form(None, description="Source language code"),
     target_language: str = Form(..., description="Target language code"),
@@ -208,20 +215,20 @@ async def translate_transcription_route(
     ),
 ) -> dict[str, Any]:
     """Translate a saved transcription while preserving segment timestamps."""
-    transcription = _get_transcription_or_404(transcription_id)
-
-    try:
-        translation = translate_transcription(
-            transcription=transcription,
-            source_language=source_language,
-            target_language=target_language,
-            model_name=model,
-        )
-        save_transcription(transcription)
-    except TranslationBackendUnavailableError as exc:
-        raise HTTPException(status_code=501, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            translation = translate_transcription(
+                transcription=transcription,
+                source_language=source_language,
+                target_language=target_language,
+                model_name=model,
+            )
+            save_transcription(transcription)
+        except TranslationBackendUnavailableError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
         "success": True,
@@ -231,7 +238,7 @@ async def translate_transcription_route(
 
 
 @router.post("/transcription/{transcription_id}/translate/tts")
-async def generate_translated_tts_route(
+def generate_translated_tts_route(
     transcription_id: str,
     target_language: str = Form(..., description="Saved translation language code"),
     tts_model: str = Form(DEFAULT_TTS_MODEL, description="TTS model to use"),
@@ -242,21 +249,21 @@ async def generate_translated_tts_route(
     ),
 ) -> dict[str, Any]:
     """Generate timestamp-aligned TTS audio for a saved translation."""
-    transcription = _get_transcription_or_404(transcription_id)
-
-    try:
-        translation = generate_translation_tts_audio(
-            transcription_id=transcription_id,
-            transcription=transcription,
-            target_language=target_language,
-            tts_model=tts_model,
-            voice=voice,
-            speed=speed,
-            replace_existing=replace_existing,
-        )
-        save_transcription(transcription)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            translation = generate_translation_tts_audio(
+                transcription_id=transcription_id,
+                transcription=transcription,
+                target_language=target_language,
+                tts_model=tts_model,
+                voice=voice,
+                speed=speed,
+                replace_existing=replace_existing,
+            )
+            save_transcription(transcription)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
         "success": True,
@@ -266,7 +273,7 @@ async def generate_translated_tts_route(
 
 
 @router.get("/transcription/{transcription_id}/translation/{language}/audio")
-async def get_translation_audio(
+def get_translation_audio(
     transcription_id: str, language: str, request: Request
 ) -> Response:
     """Stream generated translated TTS audio for a saved translation."""
@@ -289,22 +296,23 @@ async def get_translation_audio(
 
 
 @router.delete("/transcription/{transcription_id}")
-async def delete_transcription(transcription_id: str) -> dict[str, str]:
+def delete_transcription(transcription_id: str) -> dict[str, str]:
     """Delete a transcription and every file stored for it"""
-    _get_transcription_or_404(transcription_id)
-    delete_transcription_record(transcription_id)
+    with project_lock(transcription_id):
+        _get_transcription_or_404(transcription_id)
+        delete_transcription_record(transcription_id)
     return {"message": "Transcription deleted", "id": transcription_id}
 
 
 @router.get("/list")
-async def list_transcriptions() -> dict[str, Any]:
+def list_transcriptions() -> dict[str, Any]:
     """List all transcriptions, newest first"""
     transcriptions = transcription_cache.all()
     return {"transcriptions": transcriptions, "total": len(transcriptions)}
 
 
 @router.get("/subtitle/{transcription_id}")
-async def get_subtitle(
+def get_subtitle(
     transcription_id: str,
     format: str = Query("srt", description="Subtitle format: srt or vtt"),
     language: str = Query("original", description="Subtitle track language"),
@@ -320,18 +328,18 @@ async def get_subtitle(
         format: Subtitle format (srt or vtt)
         language: Subtitle track language, or original
     """
-    transcription = _get_transcription_or_404(transcription_id)
-
-    try:
-        _key, filename, content = save_subtitle(
-            transcription_id,
-            transcription,
-            format,
-            language=language,
-        )
-        save_transcription(transcription)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            _key, filename, content = save_subtitle(
+                transcription_id,
+                transcription,
+                format,
+                language=language,
+            )
+            save_transcription(transcription)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return Response(
         content=content.encode("utf-8"),
@@ -345,13 +353,13 @@ async def get_subtitle(
 
 
 @router.post("/subtitle/{transcription_id}")
-async def post_subtitle(
+def post_subtitle(
     transcription_id: str,
     format: str = Form("srt", description="Subtitle format: srt or vtt"),
     language: str = Form("original", description="Subtitle track language"),
 ) -> Response:
     """Backward-compatible subtitle download endpoint for older clients."""
-    return await get_subtitle(
+    return get_subtitle(
         transcription_id=transcription_id,
         format=format,
         language=language,
@@ -359,7 +367,7 @@ async def post_subtitle(
 
 
 @router.post("/subtitle/{transcription_id}/embed")
-async def embed_subtitle_in_video(
+def embed_subtitle_in_video(
     transcription_id: str,
     mode: str = Form("soft", description="Subtitle mode: soft or hard"),
     format: str = Form("srt", description="Subtitle format: srt or vtt"),
@@ -371,25 +379,25 @@ async def embed_subtitle_in_video(
     Soft mode muxes a selectable subtitle stream into an MKV.
     Hard mode burns subtitles into the picture and returns an MP4.
     """
-    transcription = _get_transcription_or_404(transcription_id)
-
-    try:
-        kwargs: dict[str, Any] = {
-            "transcription_id": transcription_id,
-            "transcription": transcription,
-            "mode": mode,
-            "format": format,
-        }
-        if normalize_track_language(language) != ORIGINAL_TRACK:
-            kwargs["language"] = language
-        output_key = create_subtitled_video(**kwargs)
-        save_transcription(transcription)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            kwargs: dict[str, Any] = {
+                "transcription_id": transcription_id,
+                "transcription": transcription,
+                "mode": mode,
+                "format": format,
+            }
+            if normalize_track_language(language) != ORIGINAL_TRACK:
+                kwargs["language"] = language
+            output_key = create_subtitled_video(**kwargs)
+            save_transcription(transcription)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return _stored_file_response(
         output_key,
@@ -402,7 +410,7 @@ async def embed_subtitle_in_video(
 
 
 @router.post("/dub/{transcription_id}")
-async def dub_video(
+def dub_video(
     transcription_id: str,
     language: Optional[str] = Form(
         None, description="Saved track language, or original"
@@ -430,35 +438,35 @@ async def dub_video(
     """
     Generate a dubbed video by synthesizing timestamp-aligned speech per segment.
     """
-    transcription = _get_transcription_or_404(transcription_id)
-
     if original_volume < 0 or original_volume > 1:
         raise HTTPException(
             status_code=400, detail="original_volume must be between 0.0 and 1.0"
         )
 
-    try:
-        output_key = create_dubbed_video(
-            transcription_id=transcription_id,
-            transcription=transcription,
-            language=language,
-            target_language=target_language,
-            tts_model=tts_model,
-            voice=voice,
-            speed=speed,
-            pitch=pitch,
-            original_volume=original_volume,
-            whisper_model=whisper_model,
-        )
-        save_transcription(transcription)
-    except TranslationNotConfiguredError as exc:
-        raise HTTPException(status_code=501, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            output_key = create_dubbed_video(
+                transcription_id=transcription_id,
+                transcription=transcription,
+                language=language,
+                target_language=target_language,
+                tts_model=tts_model,
+                voice=voice,
+                speed=speed,
+                pitch=pitch,
+                original_volume=original_volume,
+                whisper_model=whisper_model,
+            )
+            save_transcription(transcription)
+        except TranslationNotConfiguredError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return _stored_file_response(
         output_key,
@@ -470,7 +478,7 @@ async def dub_video(
 
 
 @router.post("/dub/{transcription_id}/subtitle")
-async def dub_and_subtitle_video(
+def dub_and_subtitle_video(
     transcription_id: str,
     language: Optional[str] = Form(
         None, description="Saved track language, or original"
@@ -498,37 +506,37 @@ async def dub_and_subtitle_video(
     ),
 ) -> Response:
     """Generate one final video containing both dubbing and subtitles."""
-    transcription = _get_transcription_or_404(transcription_id)
-
     if original_volume < 0 or original_volume > 1:
         raise HTTPException(
             status_code=400, detail="original_volume must be between 0.0 and 1.0"
         )
 
-    try:
-        output_key = create_dubbed_subtitled_video(
-            transcription_id=transcription_id,
-            transcription=transcription,
-            language=language,
-            subtitle_mode=subtitle_mode,
-            subtitle_format=subtitle_format,
-            target_language=target_language,
-            tts_model=tts_model,
-            voice=voice,
-            speed=speed,
-            pitch=pitch,
-            original_volume=original_volume,
-            whisper_model=whisper_model,
-        )
-        save_transcription(transcription)
-    except TranslationNotConfiguredError as exc:
-        raise HTTPException(status_code=501, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with project_lock(transcription_id):
+        transcription = _get_transcription_or_404(transcription_id)
+        try:
+            output_key = create_dubbed_subtitled_video(
+                transcription_id=transcription_id,
+                transcription=transcription,
+                language=language,
+                subtitle_mode=subtitle_mode,
+                subtitle_format=subtitle_format,
+                target_language=target_language,
+                tts_model=tts_model,
+                voice=voice,
+                speed=speed,
+                pitch=pitch,
+                original_volume=original_volume,
+                whisper_model=whisper_model,
+            )
+            save_transcription(transcription)
+        except TranslationNotConfiguredError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return _stored_file_response(
         output_key,

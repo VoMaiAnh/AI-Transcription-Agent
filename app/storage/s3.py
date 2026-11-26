@@ -60,6 +60,10 @@ class S3Storage:
                 signature_version="s3v4",
                 s3={"addressing_style": "path"},
                 retries={"max_attempts": 3, "mode": "standard"},
+                # Fail fast when Garage is down instead of hanging a worker
+                # thread for the default 60 seconds per attempt.
+                connect_timeout=5,
+                read_timeout=60,
             ),
         )
 

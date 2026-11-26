@@ -30,6 +30,7 @@ from app.services.tts_service import (
     DEFAULT_TTS_VOICE,
     synthesize_audio,
 )
+from app.concurrency import heavy_job
 from app.storage import ObjectNotFoundError, get_storage, keys
 from app.storage.workspace import workspace
 
@@ -51,6 +52,7 @@ def ensure_ffmpeg_available() -> None:
         raise RuntimeError("ffmpeg is not installed or is not available on PATH")
 
 
+@heavy_job()
 def _run_ffmpeg(args: list[str]) -> None:
     """Run FFmpeg and turn stderr into a concise Python exception."""
     ensure_ffmpeg_available()
@@ -157,6 +159,7 @@ def _hard_subtitle_args(
     ]
 
 
+@heavy_job()
 def create_subtitled_video(
     transcription_id: str,
     transcription: dict[str, Any],
@@ -459,6 +462,7 @@ def _render_dubbed_video(
     return output_path, target
 
 
+@heavy_job()
 def create_dubbed_video(
     transcription_id: str,
     transcription: dict[str, Any],
@@ -507,6 +511,7 @@ def create_dubbed_video(
         )
 
 
+@heavy_job()
 def create_dubbed_subtitled_video(
     transcription_id: str,
     transcription: dict[str, Any],

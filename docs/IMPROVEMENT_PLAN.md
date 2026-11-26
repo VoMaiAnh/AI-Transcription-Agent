@@ -22,7 +22,7 @@ These are correctness bugs or places where the app claims something it does not 
 | # | Finding | Where | Impact |
 |---|---------|-------|--------|
 | C1 | "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
-| C2 | Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
+| C2 | **Fixed 2026-11-26 (see section 8).** Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
 | C3 | **Fixed 2026-11-26 (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
 | C4 | **Partly fixed 2026-11-26 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
 | C5 | TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py:532](../app/services/tts_service.py#L532) | Korean or Japanese text with no language set is spoken with English rules. |
@@ -54,6 +54,8 @@ sys.modules.setdefault("whisper", types.SimpleNamespace())
 Before the next test run, check `uploads/transcriptions_index.json` and remove any entry with id `tx1` left by earlier runs. Long term, move cache loading into a FastAPI `lifespan` handler (see 3.1).
 
 #### C2. Inference blocks the event loop
+
+**Status: done.** Implemented as described below, with two changes. A semaphore limits how many heavy jobs run at once, instead of a plain lock, and it is re-entrant per thread. A per-project lock prevents lost updates. See section 8.
 
 Move slow work onto worker threads, and add one lock so parallel jobs don't overload the CPU.
 
@@ -222,7 +224,7 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
   - Start with a single worker thread and an in-process queue. Move to RQ/Celery or arq only if several users need it.
   - Report real progress: Whisper segment callbacks, segments synthesized out of N, and FFmpeg `-progress pipe:1`.
   - Support cancellation.
-- **Stop blocking the event loop now.** Before the job queue exists, turn CPU-bound routes into plain `def` or wrap the calls in `run_in_threadpool`. This is a one-day fix for C2.
+- **Done 2026-11-26 (see section 8).** **Stop blocking the event loop now.** Before the job queue exists, turn CPU-bound routes into plain `def` or wrap the calls in `run_in_threadpool`. This is a one-day fix for C2.
 - **Done 2026-11-26, with PostgreSQL instead of SQLite (see section 8).** ~~Replace dicts and JSON files with SQLite.~~ Use SQLModel or SQLAlchemy. Tables: `projects`, `segments`, `translations`, `artifacts`, `tts_results`, `jobs`.
   - This removes the full-file rewrite on every change, the write races and the filename-recovery heuristics.
   - It also enables pagination, search (FTS5) and segment edits.
@@ -487,7 +489,40 @@ python -m app.main        # then open http://localhost:8000/health
 - **Schema changes need Alembic.** `create_all` only creates missing tables. It does not alter existing ones.
 - **Every render downloads the source from Garage again.** A small local cache keyed by object key would speed up repeated renders of the same project.
 - **Uploads and downloads still pass through the API.** The 50 MB limit and the in-memory Blob downloads in the Dubbing Studio remain (see 4.4). Presigned URLs from Garage would remove both.
-- **C2 is still open.** Inference and the new storage calls still run inside `async` routes and block the event loop.
+- ~~**C2 is still open.**~~ Fixed the same day; see the next entry.
 - **Single-node Garage keeps one copy of each file.** Back up the `garage-data` and `postgres-data` Docker volumes.
 - **The old `uploads/` folder is no longer read by the app.** Keep it until the migration has been run and checked, then delete it.
 - **No assets table yet.** The "one row per file" idea from the storage discussion is replaced for now by the `projects/<id>/` prefix convention.
+
+### 2026-11-26: C2 fix, blocking work moved off the event loop
+
+**Summary.** A long transcription, translation, TTS run or render no longer freezes the server. Other requests, such as `/health`, the Archive list or video streaming, are answered while the job runs. Nothing is committed yet.
+
+#### What changed
+
+- **Worker threads for blocking work.**
+  - The upload is still read asynchronously. Audio conversion, the model, the storage upload and the database save then run in a worker thread through `run_in_threadpool`. Upload chunks are also written to disk from a worker thread. See `process_transcription` and the new `_transcribe_saved_upload` in [transcription_service.py](../app/services/transcription_service.py).
+  - In [tts_service.py](../app/services/tts_service.py), `process_tts` validates on the event loop, then synthesizes, stores and saves in the new `_synthesize_and_store` in a worker thread.
+  - Every route that touches the database, storage, a model or FFmpeg is now a plain `def` function, which FastAPI runs in its thread pool. That covers get, list, source and media streaming, translate, translated audio, subtitles, embed, dub, dub with subtitles, delete, and the TTS result, list and delete routes.
+  - The startup checks in [main.py](../app/main.py) also run in a worker thread.
+- **A limit on heavy jobs.** The new [app/concurrency.py](../app/concurrency.py) provides `heavy_job()`, a semaphore sized by the new `MAX_CONCURRENT_JOBS` setting, default 1. It wraps model loading and inference, translation, translated-audio generation, every render and every FFmpeg call. Without it, moving work to threads would let several Whisper or FFmpeg jobs compete for the CPU and memory. The semaphore is re-entrant per thread, so a dub render that calls TTS for each segment does not wait on itself.
+- **A lock per project.** Records are now saved as whole documents (see the previous entry). So two concurrent requests on the same project could each read the record, change it, and overwrite the other's change. `project_lock(id)` serialises the read, change and save sequence in every route that modifies a record. Lock order is always project lock first, then heavy-job slot, so the two cannot deadlock.
+- **Fail fast when Garage is down.** The S3 client now uses a 5-second connect timeout instead of the 60-second default, so an unreachable Garage server no longer ties up a worker thread for minutes.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 51 passed, 5 new in [tests/test_concurrency.py](../tests/test_concurrency.py) |
+| Event loop stays free during a transcription | Tested with a model that takes 1 second. A list request sent during the job returns well before the job ends. |
+| Event loop stays free during a render | Same check for the dub route |
+| The test catches the old bug | A throwaway test put back the old run-on-the-event-loop behaviour, and the timing check failed as expected. The throwaway test was then deleted. |
+| Heavy-job limit | Three concurrent jobs ran one after another with no overlap. A nested use in the same thread did not deadlock. |
+| Lost updates | Two concurrent edits to the same record both survived. |
+| mypy (strict) and ruff | Pass |
+
+#### Known limitations
+
+- **Waiting jobs occupy thread-pool threads.** A job waiting for a heavy-job slot holds a thread from FastAPI's pool, which has 40 threads. If dozens of heavy requests queue up at once, plain read requests also wait for a free thread. The job queue in 3.1 removes this, because requests then return a job id at once.
+- **Long requests can still hit timeouts.** A render still occupies one HTTP request until it finishes, so browser or proxy timeouts still apply to very long renders. The job queue fixes this too.
+- **The locks only work inside one process.** Running several API worker processes, for example `uvicorn --workers 4`, would need database-level locking instead.
