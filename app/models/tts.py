@@ -86,6 +86,10 @@ class TTSCacheEntry(BaseModel):
     duration: float
     sample_rate: int
     created_at: str
+    # Storage key of the audio file, e.g. "tts/<id>.wav". None for very old
+    # entries whose file was never found.
+    file_key: Optional[str] = None
+    output_format: Literal["wav", "mp3"] = "wav"
 
 
 class TTSListResponse(BaseModel):

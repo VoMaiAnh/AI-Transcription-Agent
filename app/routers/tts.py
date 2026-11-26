@@ -11,14 +11,13 @@ from app.models.tts import (
     TTSModelsResponse,
     TTSVoicesResponse,
 )
+from app.records import delete_tts_record, tts_cache
 from app.services.tts_service import (
     DEFAULT_TTS_VOICE,
     DEFAULT_TTS_MODEL,
-    tts_cache,
     process_tts,
     get_available_models,
     get_available_voices,
-    persist_tts_cache,
 )
 
 
@@ -132,27 +131,25 @@ async def synthesize_tts(
 @router.get("/result/{tts_id}")
 async def get_tts_result(tts_id: str) -> Any:
     """Get TTS result metadata by ID"""
-    if tts_id not in tts_cache:
+    entry = tts_cache.get(tts_id)
+    if entry is None:
         raise HTTPException(status_code=404, detail="TTS result not found")
 
-    return tts_cache[tts_id]
+    return entry
 
 
 @router.delete("/result/{tts_id}")
 async def delete_tts_result(tts_id: str) -> dict[str, str]:
-    """Delete a TTS result"""
-    if tts_id not in tts_cache:
+    """Delete a TTS result and its stored audio file"""
+    try:
+        delete_tts_record(tts_id)
+    except KeyError:
         raise HTTPException(status_code=404, detail="TTS result not found")
-
-    del tts_cache[tts_id]
-    persist_tts_cache()
     return {"message": "TTS result deleted", "id": tts_id}
 
 
 @router.get("/list")
 async def list_tts_results() -> dict[str, Any]:
-    """List all TTS results in cache"""
-    return {
-        "results": [entry.model_dump() for entry in tts_cache.values()],
-        "total": len(tts_cache),
-    }
+    """List all TTS results, newest first"""
+    results = [entry.model_dump() for entry in tts_cache.all()]
+    return {"results": results, "total": len(results)}

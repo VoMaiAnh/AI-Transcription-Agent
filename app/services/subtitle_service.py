@@ -5,8 +5,8 @@ Subtitle generation service for creating SRT and VTT files
 from pathlib import Path
 from typing import Any, Optional, cast
 
-from app.config import settings
 from app.models.transcription import TranscriptionSegment
+from app.storage import get_storage, keys
 from app.utils.file_utils import sanitize_filename
 
 SUPPORTED_SUBTITLE_FORMATS = {"srt", "vtt"}
@@ -280,23 +280,21 @@ def get_segments_from_transcription(
     ]
 
 
-def get_subtitle_output_path(
-    transcription_id: str,
+def get_subtitle_filename(
     transcription: dict[str, Any],
     format: str = "srt",
     language: Optional[str] = None,
-) -> Path:
+) -> str:
     """
-    Build a stable subtitle output path for a transcription.
+    Build a stable, filesystem-safe subtitle filename for a transcription.
 
     Args:
-        transcription_id: Transcription ID
-        transcription: Cached transcription data
+        transcription: Transcription record
         format: Subtitle format
         language: Optional track language, or original
 
     Returns:
-        Output path for the subtitle file
+        Filename such as "interview.srt" or "interview_es.vtt"
     """
     format_lower = normalize_subtitle_format(format)
     track = normalize_track_language(language)
@@ -305,27 +303,16 @@ def get_subtitle_output_path(
     base_name = Path(safe_name).stem or "subtitle"
     if track != ORIGINAL_TRACK:
         base_name = f"{base_name}_{track}"
-    extension = get_subtitle_extension(format_lower)
-    return settings.subtitle_output_dir / f"{transcription_id}_{base_name}{extension}"
+    return f"{base_name}{get_subtitle_extension(format_lower)}"
 
 
-def write_subtitle_file(
-    transcription_id: str,
+def build_subtitle(
     transcription: dict[str, Any],
     format: str = "srt",
     language: Optional[str] = None,
-) -> Path:
+) -> str:
     """
-    Generate and persist a subtitle file for a transcription.
-
-    Args:
-        transcription_id: Transcription ID
-        transcription: Cached transcription data
-        format: Subtitle format
-        language: Optional track language, or original
-
-    Returns:
-        Path to generated subtitle file
+    Generate subtitle text for a transcription track.
 
     Raises:
         ValueError: If no timed segments are available or format is unsupported
@@ -339,15 +326,61 @@ def write_subtitle_file(
             "This model doesn't provide timing information."
         )
 
-    subtitle_content = generate_subtitle(segments, format_lower)
-    subtitle_path = get_subtitle_output_path(
-        transcription_id, transcription, format_lower, language
-    )
-    subtitle_path.parent.mkdir(parents=True, exist_ok=True)
-    subtitle_path.write_text(subtitle_content, encoding="utf-8")
+    return generate_subtitle(segments, format_lower)
 
+
+def save_subtitle(
+    transcription_id: str,
+    transcription: dict[str, Any],
+    format: str = "srt",
+    language: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """
+    Generate a subtitle, store it, and record its key on the transcription.
+
+    The caller still has to save the transcription record.
+
+    Returns:
+        Tuple of (storage key, filename, subtitle text)
+    """
+    format_lower = normalize_subtitle_format(format)
+    content = build_subtitle(transcription, format_lower, language)
+    filename = get_subtitle_filename(transcription, format_lower, language)
+    key = keys.subtitle_key(transcription_id, filename)
+
+    get_storage().put_bytes(
+        key, content.encode("utf-8"), content_type=get_subtitle_media_type(format_lower)
+    )
     transcription.setdefault("subtitle_paths", {})[
         _subtitle_cache_key(format_lower, language)
-    ] = str(subtitle_path)
+    ] = key
 
+    return key, filename, content
+
+
+def write_subtitle_file(
+    transcription_id: str,
+    transcription: dict[str, Any],
+    dest_dir: Path,
+    format: str = "srt",
+    language: Optional[str] = None,
+) -> Path:
+    """
+    Save a subtitle to storage and write a local copy for FFmpeg.
+
+    Args:
+        transcription_id: Transcription ID
+        transcription: Transcription record
+        dest_dir: Scratch folder for the local copy
+        format: Subtitle format
+        language: Optional track language, or original
+
+    Returns:
+        Path to the local subtitle copy inside dest_dir
+    """
+    _key, filename, content = save_subtitle(
+        transcription_id, transcription, format, language
+    )
+    subtitle_path = dest_dir / filename
+    subtitle_path.write_text(content, encoding="utf-8")
     return subtitle_path

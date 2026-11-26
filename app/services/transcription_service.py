@@ -2,9 +2,7 @@
 Transcription service for audio/video to text conversion
 """
 
-import json
 import os
-import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +18,10 @@ from app.models.transcription import (
     TranscriptionSegment,
     STTModelInfo,
 )
-from app.utils.file_utils import sanitize_filename
+from app.records import save_transcription
+from app.storage import get_storage, guess_media_type, keys
+from app.storage.workspace import workspace
+from app.utils.file_utils import safe_remove_file, sanitize_filename
 
 ModelType = Literal["whisper", "parakeet"]
 
@@ -76,188 +77,10 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODEL_CACHE: dict[str, Any] = {}
 PARAKEET_MODEL_CACHE: dict[str, Any] = {}
 
-# In-memory storage for transcription results
-transcription_cache: dict[str, dict[str, Any]] = {}
-TRANSCRIPTION_INDEX_PATH = settings.upload_dir / "transcriptions_index.json"
-
 ALLOWED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 ALLOWED_EXTENSIONS = ALLOWED_AUDIO_EXTENSIONS | ALLOWED_VIDEO_EXTENSIONS
 UPLOAD_CHUNK_SIZE = 1024 * 1024
-UUID_PREFIX_RE = re.compile(
-    r"^(?P<id>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})_(?P<filename>.+)$"
-)
-
-
-def _parse_subtitle_timestamp(value: str) -> float:
-    """Parse SRT/VTT timestamp text into seconds."""
-    timestamp = value.strip().replace(",", ".")
-    hours, minutes, seconds = timestamp.split(":")
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-
-
-def _parse_subtitle_segments(path: Path) -> list[dict[str, Any]]:
-    """Best-effort parser for saved SRT/VTT files."""
-    if not path.exists():
-        return []
-
-    blocks = re.split(
-        r"\n\s*\n", path.read_text(encoding="utf-8", errors="ignore").strip()
-    )
-    segments: list[dict[str, Any]] = []
-
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if not lines or lines[0].upper() == "WEBVTT":
-            continue
-
-        timestamp_index = next((i for i, line in enumerate(lines) if "-->" in line), -1)
-        if timestamp_index < 0:
-            continue
-
-        start_text, end_text = lines[timestamp_index].split("-->", 1)
-        end_text = end_text.split()[0]
-        text = " ".join(lines[timestamp_index + 1 :]).strip()
-
-        if not text:
-            continue
-
-        try:
-            segments.append(
-                {
-                    "id": len(segments),
-                    "start": _parse_subtitle_timestamp(start_text),
-                    "end": _parse_subtitle_timestamp(end_text),
-                    "text": text,
-                }
-            )
-        except (ValueError, IndexError):
-            continue
-
-    return segments
-
-
-def persist_transcription_cache() -> None:
-    """Persist transcription metadata so Archive survives backend restarts."""
-    TRANSCRIPTION_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = TRANSCRIPTION_INDEX_PATH.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps(list(transcription_cache.values()), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp_path.replace(TRANSCRIPTION_INDEX_PATH)
-
-
-def _recover_transcription_from_source(
-    source_path: Path,
-) -> Optional[dict[str, Any]]:
-    """Rebuild a basic transcription record from retained media and subtitle files."""
-    match = UUID_PREFIX_RE.match(source_path.name)
-    if not match:
-        return None
-
-    transcription_id = match.group("id")
-    filename = match.group("filename")
-    file_extension = source_path.suffix.lower()
-    is_video = file_extension in ALLOWED_VIDEO_EXTENSIONS
-
-    subtitle_paths: dict[str, str] = {}
-    segments: list[dict[str, Any]] = []
-    for subtitle_path in sorted(
-        settings.subtitle_output_dir.glob(f"{transcription_id}_*")
-    ):
-        subtitle_extension = subtitle_path.suffix.lower().lstrip(".")
-        if subtitle_extension in {"srt", "vtt"}:
-            subtitle_paths[subtitle_extension] = str(subtitle_path)
-            if not segments:
-                segments = _parse_subtitle_segments(subtitle_path)
-
-    media_paths = {
-        media_path.stem.replace(f"{transcription_id}_", "", 1): str(media_path)
-        for media_path in settings.media_output_dir.glob(f"{transcription_id}_*")
-        if media_path.is_file()
-    }
-
-    return {
-        "id": transcription_id,
-        "filename": filename,
-        "result": {
-            "text": " ".join(segment["text"] for segment in segments),
-            "language": None,
-            "segments": segments,
-            "model_type": "whisper",
-        },
-        "created_at": datetime.fromtimestamp(source_path.stat().st_mtime).isoformat(),
-        "is_video": is_video,
-        "source_path": str(source_path),
-        "source_size": source_path.stat().st_size,
-        "subtitle_paths": subtitle_paths,
-        "media_paths": media_paths,
-        "translations": {},
-        "model_used": "Recovered from uploads",
-        "model_type": "whisper",
-        "time_taken": 0,
-    }
-
-
-def load_transcription_cache() -> None:
-    """Load persisted metadata, falling back to recovered upload files."""
-    transcription_cache.clear()
-
-    if TRANSCRIPTION_INDEX_PATH.exists():
-        try:
-            entries = json.loads(TRANSCRIPTION_INDEX_PATH.read_text(encoding="utf-8"))
-            for entry in entries:
-                if isinstance(entry, dict) and entry.get("id"):
-                    transcription_cache[entry["id"]] = entry
-        except (OSError, json.JSONDecodeError):
-            transcription_cache.clear()
-
-    recovered_any = False
-    for source_path in settings.source_media_dir.iterdir():
-        if not source_path.is_file():
-            continue
-        recovered = _recover_transcription_from_source(source_path)
-        if recovered and recovered["id"] not in transcription_cache:
-            transcription_cache[recovered["id"]] = recovered
-            recovered_any = True
-
-    if recovered_any or not TRANSCRIPTION_INDEX_PATH.exists():
-        persist_transcription_cache()
-
-
-def safe_remove_file(file_path: str, max_retries: int = 3, delay: float = 0.5) -> bool:
-    """
-    Safely remove a file with retries (for Windows file locking issues)
-
-    Args:
-        file_path: Path to file to remove
-        max_retries: Maximum number of retry attempts
-        delay: Delay between retries in seconds
-
-    Returns:
-        True if file was removed, False otherwise
-    """
-    import time
-
-    path = Path(file_path)
-    if not path.exists():
-        return True
-
-    for attempt in range(max_retries):
-        try:
-            os.remove(path)
-            return True
-        except (PermissionError, OSError):
-            if attempt < max_retries - 1:
-                time.sleep(delay)
-            else:
-                print(
-                    f"Warning: Could not remove file {path} after {max_retries} attempts"
-                )
-                return False
-
-    return False
 
 
 def load_whisper_model(model_size: Optional[str] = None) -> Any:
@@ -538,6 +361,15 @@ def extract_audio_from_video(video_path: str) -> str:
         raise HTTPException(status_code=500, detail=f"Error extracting audio: {str(e)}")
 
 
+def _prepare_audio(file_path: Path, file_extension: str, is_video: bool) -> str:
+    """Return a 16 kHz mono WAV path for the models, created next to the source."""
+    if is_video:
+        return extract_audio_from_video(str(file_path))
+    if file_extension != ".wav":
+        return convert_to_wav(str(file_path))
+    return str(file_path)
+
+
 async def process_transcription(
     file: Any,
     language: Optional[str] = None,
@@ -547,6 +379,9 @@ async def process_transcription(
     """
     Process a file for transcription
 
+    The upload is processed in a scratch folder. Only after the model succeeds
+    is the source copied to object storage and the record saved.
+
     Args:
         file: UploadFile to transcribe
         language: Language code
@@ -554,7 +389,8 @@ async def process_transcription(
         task: Task type
 
     Returns:
-        Tuple of (transcription_id, result dict, files_to_cleanup)
+        Tuple of (transcription_id, result dict, files_to_cleanup). The cleanup
+        list is always empty now; it is kept for API compatibility.
     """
     from fastapi import HTTPException
 
@@ -589,52 +425,35 @@ async def process_transcription(
         elif not model.startswith("whisper-"):
             raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
 
-    # Generate unique ID
     transcription_id = str(uuid.uuid4())
-
-    # Save uploaded file
-    file_path = settings.source_media_dir / f"{transcription_id}_{safe_filename}"
-    files_to_cleanup: list[str] = []
-    saved_size = 0
+    is_video = file_extension in ALLOWED_VIDEO_EXTENSIONS
+    source_key = keys.source_key(transcription_id, safe_filename)
+    storage = get_storage()
+    uploaded = False
 
     try:
-        # Save the original source for later subtitle embedding/dubbing workflows.
-        saved_size = await save_upload_file(file, file_path)
+        with workspace("transcribe-") as work:
+            file_path = work / safe_filename
+            saved_size = await save_upload_file(file, file_path)
+            audio_path = _prepare_audio(file_path, file_extension, is_video)
 
-        # Determine if it's a video file
-        is_video = file_extension in ALLOWED_VIDEO_EXTENSIONS
+            start_time = datetime.now()
+            if model_type == "parakeet":
+                result = transcribe_with_parakeet(
+                    audio_path, language=language, model_name=model
+                )
+            else:
+                result = transcribe_with_whisper(
+                    audio_path, language=language, model_size=model, task=task
+                )
+            time_taken = (datetime.now() - start_time).total_seconds()
 
-        # Extract audio if video file
-        if is_video:
-            audio_path = extract_audio_from_video(str(file_path))
-            files_to_cleanup.append(audio_path)
-        else:
-            audio_path = str(file_path)
-
-        # Convert source audio to WAV format for processing (16kHz mono).
-        # Video extraction already writes a WAV audio track.
-        if not is_video and file_extension != ".wav":
-            wav_path = convert_to_wav(audio_path)
-            if wav_path != audio_path:
-                files_to_cleanup.append(wav_path)
-            audio_path = wav_path
-
-        # Perform transcription
-        start_time = datetime.now()
-
-        if model_type == "parakeet":
-            result = transcribe_with_parakeet(
-                audio_path, language=language, model_name=model
+            # Keep the original for later subtitle embedding and dubbing.
+            storage.put_file(
+                source_key, file_path, content_type=guess_media_type(safe_filename)
             )
-        else:
-            result = transcribe_with_whisper(
-                audio_path, language=language, model_size=model, task=task
-            )
+            uploaded = True
 
-        end_time = datetime.now()
-        time_taken = (end_time - start_time).total_seconds()
-
-        # Store result in cache
         transcription_data: dict[str, Any] = {
             "id": transcription_id,
             "filename": safe_filename,
@@ -649,7 +468,7 @@ async def process_transcription(
             },
             "created_at": datetime.now().isoformat(),
             "is_video": is_video,
-            "source_path": str(file_path),
+            "source_path": source_key,
             "source_size": saved_size,
             "subtitle_paths": {},
             "media_paths": {},
@@ -658,22 +477,15 @@ async def process_transcription(
             "model_type": model_type,
             "time_taken": round(time_taken, 2),
         }
-        transcription_cache[transcription_id] = transcription_data
-        persist_transcription_cache()
+        save_transcription(transcription_data)
 
-        return transcription_id, transcription_data, files_to_cleanup
+        return transcription_id, transcription_data, []
 
     except HTTPException:
-        for f in files_to_cleanup:
-            safe_remove_file(f)
-        safe_remove_file(str(file_path))
+        if uploaded:
+            storage.delete(source_key)
         raise
     except Exception as e:
-        # Clean up on error
-        for f in files_to_cleanup:
-            safe_remove_file(f)
-        safe_remove_file(str(file_path))
+        if uploaded:
+            storage.delete(source_key)
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
-
-
-load_transcription_cache()

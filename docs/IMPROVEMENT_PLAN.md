@@ -1,0 +1,493 @@
+# SYNCRA Improvement Plan
+
+Review date: 2026-11-26. Scope: everything under `app/`, `frontend/src/`, `tests/`, and the tooling config.
+
+## 1. What the app is
+
+SYNCRA is a local-first AI media studio. It runs a FastAPI backend and a React + Vite frontend. Its job is to:
+
+1. Transcribe audio and video with Whisper (and a model labeled "Parakeet TDT").
+2. Translate transcripts with NLLB-200 (CTranslate2, int8, CPU) and keep each segment's timing.
+3. Synthesize speech on the device with Supertonic 3.
+4. Produce deliverables: SRT/VTT files, soft or burned-in subtitled video, dubbed video, and dubbed + subtitled video.
+
+The UI has five routed screens: Dashboard, Live Editor, Dubbing Studio, Archive, and AI Status.
+
+---
+
+## 2. Critical findings (fix first)
+
+These are correctness bugs or places where the app claims something it does not do.
+
+| # | Finding | Where | Impact |
+|---|---------|-------|--------|
+| C1 | "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
+| C2 | Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
+| C3 | **Fixed 2026-11-26 (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
+| C4 | **Partly fixed 2026-11-26 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
+| C5 | TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py:532](../app/services/tts_service.py#L532) | Korean or Japanese text with no language set is spoken with English rules. |
+| C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
+| C7 | Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py:89](../app/main.py#L89) | The built app fails on refresh or on shared links. |
+| C8 | `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [main.py:110](../app/main.py#L110) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
+| C9 | **Fixed 2026-11-26 (see section 8).** Tests write to the real `uploads/transcriptions_index.json`. Index paths are computed at import time, so the `UPLOAD_DIR` monkeypatch comes too late. | [tests/conftest.py](../tests/conftest.py) | Running pytest can corrupt real archive data. |
+| C10 | The dub fitter cuts off speech. Audio more than 2x longer than its slot is sliced with `audio[:target_ms]`, and words are lost without a warning. | [media_service.py:201](../app/services/media_service.py#L201) | Dubs drop endings of sentences, often in translated tracks, which run longer. |
+
+### 2.1 How to fix each critical bug
+
+Suggested order: C9 → C2 → C3, C4, C5 (all in the TTS service) → C7, C8 → C10 → C1 → C6. The first two protect data and stop the server from freezing. None of these snippets have been run yet.
+
+#### C9. Tests write to the real archive
+
+**Status: done.** Implemented in [tests/conftest.py](../tests/conftest.py), with a broader version of the approach below. See section 8.
+
+Add a test setup file that points uploads at a temporary folder before any `app` import. Environment variables take priority over `.env` in pydantic-settings.
+
+```python
+# tests/conftest.py
+import os, sys, tempfile, types
+
+os.environ["UPLOAD_DIR"] = tempfile.mkdtemp(prefix="syncra-tests-")
+sys.modules.setdefault("torch", types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)))
+sys.modules.setdefault("whisper", types.SimpleNamespace())
+```
+
+Before the next test run, check `uploads/transcriptions_index.json` and remove any entry with id `tx1` left by earlier runs. Long term, move cache loading into a FastAPI `lifespan` handler (see 3.1).
+
+#### C2. Inference blocks the event loop
+
+Move slow work onto worker threads, and add one lock so parallel jobs don't overload the CPU.
+
+- In [transcription_service.py](../app/services/transcription_service.py), keep the upload step async. Move everything after the upload into a plain function and await it on a thread:
+  ```python
+  from fastapi.concurrency import run_in_threadpool
+  result = await run_in_threadpool(_extract_and_transcribe, file_path, is_video, model_type, language, model, task)
+  ```
+- In [tts_service.py](../app/services/tts_service.py), wrap `synthesize_audio` and `save_audio_to_file` in `process_tts` the same way.
+- In [routers/transcription.py](../app/routers/transcription.py), change the translate, translate-TTS, subtitle, embed and dub routes from `async def` to `def`. FastAPI then runs them in its threadpool. `post_subtitle` calls `await get_subtitle(...)`, so drop that `await` too.
+- Add a shared lock around every model call and FFmpeg render. Add a second lock inside both `persist_*_cache` functions so two threads can't write the JSON index at once.
+  ```python
+  INFERENCE_LOCK = threading.Lock()
+  with INFERENCE_LOCK:
+      result = whisper.transcribe(...)
+  ```
+
+#### C3. Phantom TTS history entries
+
+**Status: done another way.** The move to Garage stores translated audio under `projects/<id>/audio/`, and the file-scanning recovery no longer exists. The migration script skips the existing phantom entries. See section 8. The steps below described the fix for the old file layout.
+
+1. In [config.py](../app/config.py), add a `translation_audio_dir` property that returns `uploads/translation_audio`, like the other folder properties.
+2. Point `_translation_audio_path` in [translation_service.py](../app/services/translation_service.py) at that folder.
+3. In `load_tts_cache`, skip any file or index entry whose id is not a UUID. Real TTS files are always named by UUID.
+   ```python
+   def _is_uuid(value: str) -> bool:
+       try:
+           uuid.UUID(value)
+           return True
+       except ValueError:
+           return False
+   ```
+
+Existing translated audio keeps working, because the index stores each file's full path. The filter also clears the phantom rows already saved in `tts_index.json`.
+
+#### C4. TTS files leak and can't be replayed
+
+**Status: partly done.** Steps 1 and 3 are in place: entries store `file_key` and `output_format`, and DELETE removes the stored audio. Still to do: the playback route (step 2, which should stream from storage with the helper the transcription router uses) and hiding `file_key` in the list (step 4).
+
+1. Add `file_path: Optional[str] = None` and `output_format: str = "wav"` to `TTSCacheEntry` in [models/tts.py](../app/models/tts.py). Fill them in `process_tts` and in recovery.
+2. Add a playback route to [routers/tts.py](../app/routers/tts.py):
+   ```python
+   @router.get("/result/{tts_id}/audio")
+   def get_tts_audio(tts_id: str) -> FileResponse:
+       entry = tts_cache.get(tts_id)
+       if not entry or not entry.file_path or not Path(entry.file_path).is_file():
+           raise HTTPException(404, "TTS audio not available")
+       path = Path(entry.file_path)
+       return FileResponse(path, media_type="audio/wav" if path.suffix == ".wav" else "audio/mpeg")
+   ```
+3. In the delete route, call `safe_remove_file(entry.file_path)` before removing the entry.
+4. In `/tts/list`, use `model_dump(exclude={"file_path"})` so server paths are not sent to the browser.
+
+#### C5. TTS auto-detect never runs
+
+In `process_tts`, pass "no language" through instead of defaulting to English:
+
+```python
+lang = (language or "").strip().lower()
+normalized_language = None if lang in {"", "auto"} else normalize_language_code(lang)
+```
+
+`synthesize_audio` already runs `detect_language` when it receives `None`. Store the detected language in the cache entry so history shows it.
+
+#### C7. Production deep links return 404
+
+In [main.py](../app/main.py), replace the root route with a catch-all registered after the routers. It serves real files from `frontend/dist` and sends every other path to `index.html`.
+
+```python
+dist_root = frontend_dist.resolve()
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def spa(full_path: str):
+    if full_path.startswith(("api/", "health", "docs", "redoc", "openapi.json")):
+        raise HTTPException(404)
+    candidate = (frontend_dist / full_path).resolve()
+    if candidate.is_file() and candidate.is_relative_to(dist_root):
+        return FileResponse(candidate)
+    index = frontend_dist / "index.html"
+    if index.exists():
+        return FileResponse(index)
+    return {"name": settings.APP_NAME, "docs": "/docs"}
+```
+
+The `is_relative_to` check blocks path traversal. This route also serves `vite.svg` and the `Logo` folder, so the separate Logo mount becomes optional.
+
+#### C8. Health check reports the wrong device and checks nothing
+
+```python
+from app.services.transcription_service import DEVICE, get_available_models as stt_models
+
+checks = {
+    "ffmpeg": shutil.which("ffmpeg") is not None,
+    "whisper": importlib.util.find_spec("whisper") is not None,
+    "supertonic": importlib.util.find_spec("supertonic") is not None,
+    "ctranslate2": importlib.util.find_spec("ctranslate2") is not None,
+}
+status = "healthy" if all(checks.values()) else "degraded"
+```
+
+Return `DEVICE`, `checks` and `[m.id for m in stt_models()]`. Add `checks` to `HealthResponse` in the frontend types, and show a pass or fail row per check on the AI Status page.
+
+#### C10. Dubs lose words
+
+Create one shared helper, such as `app/services/audio_fit.py`, and delete the two copies of `_fit_audio_to_duration` and `_audio_array_to_segment`. The helper:
+
+1. Lets speech run into the silence before the next segment.
+2. Speeds up with FFmpeg `atempo`, which keeps pitch and sounds better than pydub `speedup`.
+3. If speech still doesn't fit, fades out and returns a warning instead of cutting silently.
+
+```python
+MAX_TEMPO = 1.5  # faster than this gets hard to follow
+
+def time_stretch(audio: AudioSegment, rate: float) -> AudioSegment:
+    buf = io.BytesIO()
+    audio.export(buf, format="wav")
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-filter:a", f"atempo={rate:.3f}", "-f", "wav", "pipe:1"],
+        input=buf.getvalue(), capture_output=True, check=True,
+    )
+    return AudioSegment.from_file(io.BytesIO(out.stdout), format="wav")
+
+def fit_speech(audio: AudioSegment, room_ms: int) -> tuple[AudioSegment, str | None]:
+    if len(audio) <= room_ms:
+        return audio, None
+    audio = time_stretch(audio, min(len(audio) / room_ms, MAX_TEMPO))
+    if len(audio) <= room_ms + 20:
+        return audio, None
+    over = len(audio) - room_ms
+    return audio[:room_ms].fade_out(60), f"cut {over} ms"
+```
+
+Callers compute `room_ms` as the next segment's start minus this segment's start, and use the media end for the last segment. Collect warnings with segment ids. Save them as `fit_warnings` on the translation record and return a count in a response header, so the UI can show which lines need shorter text.
+
+#### C1. "Parakeet TDT" is really Whisper
+
+- **Option A, do now: make the label honest.** Keep the id `parakeet-tdt-0.6b` so saved records still match. Change its name and description in `STT_MODELS` to something like "Whisper Small (word timestamps)". Update the same claims in [main.py](../app/main.py), the README, the sidebar footer in [Layout.tsx](../frontend/src/components/layout/Layout.tsx) and the Live Editor model dropdown. Remove `optimum` and `onnx` from [requirements.txt](../requirements.txt).
+- **Option B, later: use the real Parakeet.** One candidate is the `onnx-asr` package, which runs on CPU without NeMo. This API sketch is untested, so check it against the package's current docs:
+  ```python
+  import onnx_asr
+  model = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3")
+  vad = onnx_asr.load_vad("silero")
+  for seg in model.with_vad(vad).recognize(wav_path):
+      segments.append(TranscriptionSegment(id=len(segments), start=seg.start, end=seg.end, text=seg.text))
+  ```
+  The app already produces the 16 kHz mono WAV it expects.
+
+#### C6. No text-to-speech screen
+
+1. In [App.tsx](../frontend/src/App.tsx), replace the `/tts` redirect with `<Route path="/tts" element={<TTSPage />} />`.
+2. Export `TTSPage` from [pages/index.ts](../frontend/src/pages/index.ts).
+3. Add `{ to: "/tts", label: "Text to Speech", icon: "TS" }` to `navItems` in [Layout.tsx](../frontend/src/components/layout/Layout.tsx).
+4. The page hasn't been shown since the redesign. Its styles may not match the new layout, and it may not use the current API options. Run `npm run build` and check it in the browser.
+5. Once the C4 audio route exists, add a `getTTSAudioUrl` helper to the API client and a Play button on TTS rows in Archive.
+
+---
+
+## 3. Backend improvement plan
+
+### 3.1 Architecture
+
+- **Job queue for long work.** Turn transcribe, translate, translated-TTS, embed and dub into background jobs.
+  - `POST` returns `{job_id}` at once.
+  - `GET /api/v1/jobs/{id}` returns status and progress.
+  - `GET /api/v1/jobs/{id}/events` streams progress with Server-Sent Events.
+  - Start with a single worker thread and an in-process queue. Move to RQ/Celery or arq only if several users need it.
+  - Report real progress: Whisper segment callbacks, segments synthesized out of N, and FFmpeg `-progress pipe:1`.
+  - Support cancellation.
+- **Stop blocking the event loop now.** Before the job queue exists, turn CPU-bound routes into plain `def` or wrap the calls in `run_in_threadpool`. This is a one-day fix for C2.
+- **Done 2026-11-26, with PostgreSQL instead of SQLite (see section 8).** ~~Replace dicts and JSON files with SQLite.~~ Use SQLModel or SQLAlchemy. Tables: `projects`, `segments`, `translations`, `artifacts`, `tts_results`, `jobs`.
+  - This removes the full-file rewrite on every change, the write races and the filename-recovery heuristics.
+  - It also enables pagination, search (FTS5) and segment edits.
+- **Done 2026-11-26 with Garage (see section 8); the retention policy is still open.** **One storage layer.** `storage/local.py` exists but nothing uses it. Route all file access through it with fixed subfolders: `sources/`, `subtitles/`, `renders/`, `tts/`, `translation_audio/`. That fixes C3. Add a retention policy that auto-deletes renders older than N days.
+- **Lazy model loading with memory limits.** Model caches never evict, so Whisper large, NLLB and Supertonic can all sit in RAM at once. Add an LRU with a configurable budget and an `/api/v1/models/{id}/unload` endpoint. Also import `torch` and `whisper` lazily so startup is fast.
+- **Mostly done 2026-11-26 (see section 8).** The JSON cache loading is gone, and tables are created in a `lifespan` handler. Still at import time: the `torch` and `whisper` imports. **Startup side effects.** Move `load_*_cache()` and directory creation into a FastAPI `lifespan` handler instead of running them at import time. That fixes C9 and lets tests inject a temporary upload directory.
+
+### 3.2 Speech-to-text
+
+- **Resolve C1.** Pick one:
+  1. Implement real Parakeet TDT 0.6B v3 through an ONNX runtime package such as `onnx-asr` or through NeMo. Check licensing and Windows support first.
+  2. Or rename the option to "Whisper Small (word timestamps)" and remove the Parakeet claims and unused deps.
+- **Consider faster-whisper** (CTranslate2, already a dependency for NLLB). It is usually much faster than `openai-whisper` on CPU, has built-in VAD and gives word timestamps.
+- Use `fp16=True` on CUDA. It is hard-coded to `False` today.
+- **Return word timestamps and confidence** per segment. They enable karaoke captions, low-confidence highlighting and precise re-timing.
+- **Replace moviepy with one FFmpeg call** to extract 16 kHz mono WAV. This drops a heavy dependency and removes the second WAV conversion step.
+- Read limits (max size, formats) from config, and expose them at `GET /api/v1/config` so the frontend stops copying them.
+
+### 3.3 Translation
+
+- Expose more languages. NLLB supports about 200, but only 16 are listed. Mark languages that are subtitle-only (no Supertonic voice) instead of hiding them.
+- Allow re-translating a single segment and preserve manual edits on re-translate.
+- Add a glossary for terms that must not be translated, such as brand and product names.
+- Translate with context. Batch neighbouring segments so short fragments are not translated alone.
+
+### 3.4 Text-to-speech and dubbing
+
+- Fix C4 and C5. Store `file_path`, `format` and `size` on each TTS entry, add `GET /api/v1/tts/result/{id}/audio`, and delete the file on DELETE.
+- Pitch is validated and then ignored. Either implement it with FFmpeg (`asetrate` + `atempo`, or rubberband) or drop it from the API and UI. Do the same for `instruction`.
+- **Better time fitting (fixes C10).**
+  - Time-stretch with FFmpeg `atempo` or rubberband instead of pydub `speedup`, which sounds choppy.
+  - When even 2x does not fit, let speech borrow silence from the next gap.
+  - Otherwise, return a per-segment warning list instead of cutting audio.
+- Synthesize segments in parallel or in batches. Cache per-segment audio by a hash of text, voice and speed, so a re-render only rebuilds changed segments.
+- Remove the duplicated helpers. `_audio_array_to_segment` and `_fit_audio_to_duration` exist in both media and translation services. `safe_remove_file` and `extract_audio_from_video` each exist twice.
+
+### 3.5 API quality and security
+
+- Use the response models that already exist (`TranscriptionResponse`, `TTSResponse`, `TranscriptionInfo`) as `response_model`.
+- Stop returning server file paths (`source_path`, `subtitle_paths`, `media_paths`) to the client. Return artifact keys and URLs instead.
+- Paginate `/list` and `/tts/list`. Add a lightweight summary listing without full transcript text.
+- Add `PATCH /api/v1/transcription/{id}/segments` so edits can be saved (see 4.2).
+- CORS: `allow_origins=["*"]` together with `allow_credentials=True` is invalid per the CORS spec and too open. Default to the dev origin and read the list from `.env`.
+- Validate uploads by content as well as extension. Probe with `ffprobe` before saving the record.
+- Return sanitized error messages. Raw exception text currently leaks into `detail`.
+- Add a SPA fallback route for C7, and serve `vite.svg` and other root public files.
+- Add optional API-key auth before anyone exposes the server beyond localhost.
+
+### 3.6 Dead code to remove
+
+- `app/utils/audio_utils.py` and most of `app/utils/file_utils.py`, which nothing imports.
+- `app/storage/local.py`, unless it is adopted as the storage layer in 3.1.
+- Legacy `target_language` and Whisper-translate branches in the dub pipeline, once old clients are gone.
+
+---
+
+## 4. Frontend improvement plan
+
+### 4.1 Structure
+
+- **Delete or merge the four unrouted pages.** `TranscriptionPage`, `TTSPage`, `HistoryPage` and `SubtitleGeneratorPage` hold about 1,400 lines that never render. Salvage `TTSPage` for C6.
+- **Split the two big pages.** `LiveEditorPage.tsx` and `DubbingStudioPage.tsx` are each over 1,000 lines. Extract `MediaDropzone`, `TranscriptPanel`, `TranslationPanel`, `VoiceControls`, `Timeline`, `ExportPanel` and `ProjectLibrary`, plus hooks such as `useProject(id)` and `useModelCatalog()`.
+- **One source of truth for catalogs.** STT models, voices, TTS languages and translation languages are hard-coded in several pages. The Live Editor even lists `zh`, which translation does not support. Load them once from the API, through a context or TanStack Query, and delete the fallback copies.
+- **Use TanStack Query for data fetching.** It handles caching, refetch after mutations, loading states and polling job status. It replaces the hand-written `mounted` flags.
+- **Split the CSS.** `index.css` is over 2,000 lines. Use CSS modules or co-located files per component, and keep design tokens in one file.
+
+### 4.2 Make the Live Editor an editor
+
+Today the transcript cannot be edited, even though the screen is called Live Editor.
+
+- Inline-edit segment text, start and end. Split and merge segments. Undo and redo. Save with the new PATCH endpoint.
+- Click a segment to seek the player. Highlight the active segment from `currentTime`. Today `index === 1` is always highlighted.
+- Remove the hard-coded "Speaker_01" and "Introduction" labels until diarization exists (see 6).
+- When a project opens from Archive, load the source media from `/transcription/{id}/source`. The endpoint exists, but the editor shows no media.
+- Warn before the 4,000-character cut in "Run Dubbing Pass", or chunk the text automatically.
+
+### 4.3 Replace fake UI signals with real data
+
+| Fake element | Replace with |
+|--------------|--------------|
+| Random progress bar during transcription | Job progress from Server-Sent Events |
+| Decorative waveform in Live Editor and Studio timeline | Real waveform from wavesurfer.js or server-computed peaks |
+| Fixed 00:00–00:40 timeline ruler, first 8 segments only | Scaled ruler from media duration, all segments as blocks, zoom and scroll |
+| Dashboard "AI Processing Queue" meters | Live job list with status |
+| Dashboard storage meters (count × 8%) | Real disk use per folder from a `/api/v1/storage` endpoint |
+| "Completed" badge on every row | Actual job status, including failed |
+
+### 4.4 Dubbing Studio
+
+- Preview and download renders from the persisted media URL. Today the whole video is fetched into a Blob in memory first.
+- Show each segment's dub fit, such as "fits", "sped up 1.4x" or "overflow", so users can fix text before rendering.
+- Let users regenerate one segment's dub audio instead of the whole track.
+- Allow rendering an audio-only project into audio deliverables, such as a dubbed MP3 and an SRT.
+
+### 4.5 UX polish
+
+- Replace `window.confirm` with an in-app confirm dialog. Add toasts for success, copy-to-clipboard and errors.
+- Handle clipboard failures, since `navigator.clipboard` rejects outside secure contexts.
+- Use a per-panel error state instead of one shared error string.
+- Accessibility: use real icons with labels instead of "DB" and "LE" glyph text, check focus styles and colour contrast, and add keyboard shortcuts for the editor (play/pause, next segment, split).
+- Make the archive search also match transcript text, not only filename and model.
+
+---
+
+## 5. Quality, tooling and delivery
+
+- **Tests**
+  - Add a `conftest.py` that sets a temporary `UPLOAD_DIR` before any `app` import (fixes C9).
+  - Add unit tests for dub fitting, language normalization and cache recovery.
+  - Add API tests for TTS and translation routes with mocked models.
+  - Add frontend tests with Vitest and React Testing Library, plus one Playwright smoke test.
+- **CI.** A GitHub Actions workflow running ruff, mypy, pytest, `tsc`, ESLint and `vite build` on every PR.
+- **Pre-commit fixes**
+  - The bandit hook points to `app/pyproject.toml`, which does not exist, so the hook fails.
+  - The mypy hook installs `sqlalchemy[mypy]`, which the app does not use.
+  - The hadolint hook has no Dockerfile to check.
+  - `no-commit-to-branch` blocks `main`, but all history is on `main`. Pick a branch workflow or drop the hook.
+- **Frontend lint.** The `lint` script calls ESLint, but ESLint and its plugins are not in `package.json`. Add them as devDependencies. Turn `react-hooks/exhaustive-deps` back on, since it is off and hides stale-closure bugs.
+- **Dependencies**
+  - Move `pytest`, `httpx` and `pre-commit` into a dev requirements file or a `pyproject.toml` extra.
+  - Remove `optimum`, `onnx` and `aiofiles` unless C1 option 1 needs them.
+  - Pin versions or adopt `uv` with a lockfile.
+- **Docker.** Add a Dockerfile with FFmpeg included, a volume for the Hugging Face model cache, and a `docker-compose.yml` with a CUDA variant.
+- **README**
+  - Update the project tree, which is missing the media, translation and Parakeet services and the page list.
+  - Fix the `/dub` example, which still sends `voice=default`.
+  - Document the translation endpoints.
+  - Choose a license, since the license section is still a placeholder.
+
+---
+
+## 6. New feature suggestions
+
+Ordered roughly by value for a dubbing and subtitle studio.
+
+1. **Vocal and background separation.** Use Demucs to split speech from music and effects before dubbing. The dub then keeps the original soundtrack and removes only the voice. Today it lowers the whole mix, so the original voice still bleeds through.
+2. **Speaker diarization.** Use pyannote, or WhisperX alignment plus diarization, for real speaker labels. In the Studio, assign a different voice per speaker.
+3. **Full segment editor with waveform timeline.** Drag segment edges on the waveform, use a multi-track view (source, dub, subtitles), mute and solo, and regenerate per segment.
+4. **Subtitle styling and standards.** Set font, size, colour, outline, position and max characters per line. Add automatic line breaking and reading-speed (CPS) warnings. Export ASS and TTML in addition to SRT and VTT. Burn-in uses the styling.
+5. **Word-level karaoke captions.** Use word timestamps for word-by-word highlighted captions, which are popular for short-form video.
+6. **Batch processing.** Drop many files, queue them with one preset (model, target languages, voice), then download all results as one ZIP.
+7. **Multi-language export in one pass.** Pick several target languages and render subtitles and dubs for all of them, with one MKV that holds multiple audio and subtitle tracks.
+8. **Live microphone transcription.** Stream from the browser mic with chunked or streaming Whisper. This would earn the "Live" in Live Editor.
+9. **Optional AI writing tools.** Summaries, chapter markers, titles, keywords and context-aware translation polishing through an LLM. Keep it opt-in, since the app is on-device by design. Run it locally or through a hosted API such as Claude.
+10. **More export formats.** Transcript as DOCX, PDF, Markdown or JSON. YouTube chapter timestamps.
+11. **Model manager.** Download, update and unload models from the AI Status page. Show disk and RAM use per model and a GPU/CPU toggle.
+12. **Projects and search.** Folders and tags, full-text search across all transcripts with SQLite FTS5, and favourites.
+13. **Review mode.** Highlight low-confidence words. A reviewer can accept or fix them, with a "reviewed" status per project.
+14. **Pluggable TTS engines.** An engine interface so other local TTS models, including ones with voice cloning from a reference clip, can sit next to Supertonic. Add consent checks if cloning is added.
+15. **Multi-user mode.** Login, per-user workspaces, storage quotas and an auto-cleanup policy, for running SYNCRA on a shared server.
+
+---
+
+## 7. Suggested roadmap
+
+| Phase | Length | Contents |
+|-------|--------|----------|
+| 0. Stabilize | about 1 week | C1 decision, C2 threadpool fix, C3–C10, delete dead pages, restore a TTS screen, fix pre-commit and lint deps, safe test fixtures |
+| 1. Foundations | 2–3 weeks | SQLite, job queue with SSE progress, FFmpeg-only media path, storage layer, `/config` endpoint; frontend split into components, TanStack Query, real waveform and timeline, editable and savable segments |
+| 2. Studio quality | 3–4 weeks | Vocal separation, better time-stretch with per-segment fit report, subtitle styling and ASS, diarization with voice per speaker, batch and multi-language export |
+| 3. Platform | ongoing | Docker and CI, model manager, search and projects, live mic, optional LLM tools, auth and multi-user |
+
+Phase 0 has the best return for the effort. It removes the misleading Parakeet claim, stops the server from freezing during jobs, and fixes data and archive bugs users can already hit.
+
+---
+
+## 8. Implementation log
+
+### 2026-11-26: C9 fix, PostgreSQL archive, Garage media storage
+
+**Summary.** Tests can no longer touch the real archive. Archive records moved from two JSON files into PostgreSQL. Media files moved from `uploads/` folders into Garage, a self-hosted S3-compatible object store. FFmpeg and Whisper now work in a per-job scratch folder that is deleted when the job ends. Nothing is committed yet.
+
+#### C9: tests no longer write to the real archive
+
+- [tests/conftest.py](../tests/conftest.py) sets `UPLOAD_DIR`, `DATABASE_URL` (a throwaway SQLite file), `STORAGE_BACKEND=local`, `LOCAL_STORAGE_DIR` and `WORK_DIR` to a temporary folder before any `app` import. Environment variables take priority over `.env`.
+- It refuses to run if settings still point at the repo's `uploads/` folder.
+- An autouse fixture gives every test empty tables and an empty storage folder.
+- A regression test in [tests/test_db.py](../tests/test_db.py) checks the isolation.
+- **Evidence:** before the fix, a test run changed `uploads/transcriptions_index.json`, and the file already held a test record with id `tx1`. After the fix, the file is byte-for-byte unchanged after each test run.
+
+#### Archive records in PostgreSQL
+
+- [app/db.py](../app/db.py) holds the SQLAlchemy engine, the `transcriptions` and `tts_results` tables, and `RecordStore`.
+- Each record keeps its existing dict shape as a JSON document (JSONB on PostgreSQL). `id`, `filename`, `created_at`, `is_video`, `model_used` and `model` are also copied into columns for sorting and filtering.
+- `RecordStore` behaves like a dict. Reads return fresh copies, so a changed record must be saved with `save_transcription(record)` or `store[id] = record`.
+- [app/records.py](../app/records.py) defines the two stores and the save and delete helpers. It has no ML imports, so scripts can use it without loading PyTorch.
+- Tables are created at startup in a FastAPI `lifespan` handler in [app/main.py](../app/main.py). There are no Alembic migrations yet.
+- Removed: the JSON index files as the app's source of truth, `persist_*_cache`, `load_*_cache`, and the recovery that guessed records from filenames.
+
+#### Media files in Garage (S3-compatible)
+
+- New package [app/storage/](../app/storage/) with one interface and two backends:
+  - [s3.py](../app/storage/s3.py) for Garage or any S3-compatible service, using boto3 with path-style addressing.
+  - [local.py](../app/storage/local.py) for tests and offline use, with atomic writes and key validation.
+- Responses pass `Range` headers through, so video players can seek. Verified with HTTP 206 responses on both backends.
+- Key layout, from [keys.py](../app/storage/keys.py):
+  ```
+  projects/<id>/source/<filename>
+  projects/<id>/subtitles/<name>.srt|.vtt
+  projects/<id>/audio/translation_<lang>.wav
+  projects/<id>/renders/<name>.mp4|.mkv
+  tts/<tts_id>.wav|.mp3
+  ```
+- Deleting a transcription now deletes everything under `projects/<id>/` in one call.
+- [workspace.py](../app/storage/workspace.py) gives each job a temporary folder under `WORK_DIR`, which defaults to the system temp folder. It is removed when the job ends. Only scratch copies live there. The permanent copy is in Garage.
+
+#### Service and router changes
+
+| Area | Change |
+|------|--------|
+| Transcription | The upload is processed in a scratch folder. The source goes to storage only after the model succeeds, and is removed again if saving the record fails. |
+| Subtitles | New `save_subtitle()` stores the file and records its key. `write_subtitle_file()` now takes a `dest_dir` and writes a local copy only for FFmpeg. Download filenames no longer start with the transcription id. |
+| Renders | `create_subtitled_video`, `create_dubbed_video` and `create_dubbed_subtitled_video` download the source, render, upload, and return the storage key. The combined render reuses the dub from the same scratch folder instead of rendering it twice. |
+| Translation audio | Stored at `projects/<id>/audio/translation_<lang>.wav`. This fixes C3. |
+| TTS | Audio stored at `tts/<id>.<fmt>`. Entries gained `file_key` and `output_format`, and DELETE removes the audio. This partly fixes C4. |
+| Routers | All file responses go through one helper that streams from storage and returns 410 when an object is missing. `/list` and `/tts/list` read newest-first in one query. |
+| Health | `/health` now returns `checks.database`, `checks.storage` and `storage_backend`. `status` is `degraded` when either check fails. |
+
+**Compatibility.** Record field names are unchanged, so the frontend needed no changes. The values of `source_path`, `subtitle_paths`, `media_paths` and translation `tts_audio_path` are now storage keys, not filesystem paths. As a side effect, server paths no longer leak to the browser (part of 3.5).
+
+#### Infrastructure and scripts
+
+| File | Purpose |
+|------|---------|
+| [docker-compose.yml](../docker-compose.yml) | `postgres:17.11-alpine` and `dxflrs/garage:v2.5.0`, bound to 127.0.0.1, with named volumes for data. |
+| [deploy/garage/garage.toml.template](../deploy/garage/garage.toml.template) | Single-node Garage config: SQLite metadata engine, `replication_factor = 1`. |
+| [scripts/setup_storage.py](../scripts/setup_storage.py) | Creates `.env` and `garage.toml` with random secrets, starts the containers, applies the Garage layout, creates the bucket and access key, and writes the key to `.env`. Safe to rerun. Standard library only. |
+| [scripts/migrate_legacy_archive.py](../scripts/migrate_legacy_archive.py) | Copies the old JSON archive and its files into PostgreSQL and Garage. Supports `--dry-run` and `--force`. Never modifies `uploads/`. Skips records whose id is not a UUID: the C9 test record and the C3 phantom entry. |
+| [requirements.txt](../requirements.txt) | Added `sqlalchemy`, `psycopg[binary]` and `boto3`, plus `moto[s3]` for tests. |
+| [.gitignore](../.gitignore) | Ignores the generated `deploy/garage/garage.toml`, which holds secrets. |
+| [README.md](../README.md) | New "Storage: PostgreSQL and Garage" setup section, Docker added to prerequisites. |
+
+New settings in [app/config.py](../app/config.py): `DATABASE_URL`, `STORAGE_BACKEND`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `LOCAL_STORAGE_DIR` and `WORK_DIR`. The defaults point at the Docker services. The old per-folder properties (`source_media_dir`, `tts_output_dir` and so on) were removed.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 46 passed, up from 13. New tests cover the record store, both storage backends (S3 through `moto`), range requests, unsafe keys, project deletion and the C9 guard. |
+| Real archive after tests | Unchanged, compared byte-for-byte against a backup |
+| Migration dry run on the real archive | 18 transcriptions, 24 TTS entries, 60 files, 181.7 MB, 0 missing files. Skipped `tx1` and the phantom translation entry. |
+| End-to-end run in offline mode (SQLite and local storage, on a copy of the archive) | Migration succeeded, and a second run skipped all records. Health was healthy. Source streaming returned 206. Subtitle download worked. A real FFmpeg soft-subtitle render was uploaded and streamed back. Delete removed all project files. No scratch folders were left behind. |
+| Bug found and fixed during that run | Temporary file names repeated the full filename and went past the Windows 260-character path limit. Both backends now use short temporary names. |
+
+**Not verified yet: live PostgreSQL and Garage.** Docker Desktop was not running, and starting it from the session was not permitted.
+
+- The S3 code path is tested against `moto`, an S3 emulator, not against Garage itself.
+- The Garage commands in `setup_storage.py` follow the Garage quick-start: `layout assign`, `layout apply`, `bucket create`, `key create` and `bucket allow`. They have not been run against v2.5.0. The script parses `layout show` and `key create` output with regular expressions. If Garage changed that wording, the script stops with the raw output so the key can be copied into `.env` by hand.
+
+**First run on your machine:**
+
+```bash
+pip install -r requirements.txt
+python scripts/setup_storage.py --capacity 100G
+python scripts/migrate_legacy_archive.py --dry-run
+python scripts/migrate_legacy_archive.py
+python -m app.main        # then open http://localhost:8000/health
+```
+
+#### Known limitations and follow-ups
+
+- **Schema changes need Alembic.** `create_all` only creates missing tables. It does not alter existing ones.
+- **Every render downloads the source from Garage again.** A small local cache keyed by object key would speed up repeated renders of the same project.
+- **Uploads and downloads still pass through the API.** The 50 MB limit and the in-memory Blob downloads in the Dubbing Studio remain (see 4.4). Presigned URLs from Garage would remove both.
+- **C2 is still open.** Inference and the new storage calls still run inside `async` routes and block the event loop.
+- **Single-node Garage keeps one copy of each file.** Back up the `garage-data` and `postgres-data` Docker volumes.
+- **The old `uploads/` folder is no longer read by the app.** Keep it until the migration has been run and checked, then delete it.
+- **No assets table yet.** The "one row per file" idea from the storage discussion is replaced for now by the `projects/<id>/` prefix convention.

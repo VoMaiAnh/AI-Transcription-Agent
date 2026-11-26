@@ -1,0 +1,33 @@
+# Garage configuration for a single-node SYNCRA install.
+#
+# scripts/setup_storage.py copies this file to garage.toml and fills in random
+# secrets. Do not commit garage.toml.
+#
+# Reference: https://garagehq.deuxfleurs.fr/documentation/reference-manual/configuration/
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+
+# SQLite is slower than LMDB but tolerates unclean shutdowns better, which
+# suits a desktop machine where Docker may be stopped abruptly.
+db_engine = "sqlite"
+
+# One node keeps one copy of each object. Back up the garage-data volume.
+replication_factor = 1
+
+# Compress stored blocks with zstd. Media is already compressed, so keep it low.
+compression_level = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "__RPC_SECRET__"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.garage.localhost"
+
+[admin]
+api_bind_addr = "[::]:3903"
+admin_token = "__ADMIN_TOKEN__"
+metrics_token = "__METRICS_TOKEN__"

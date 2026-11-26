@@ -1,178 +1,106 @@
 """
-Local file storage backend
+Local filesystem storage backend.
+
+Used by tests and for offline development. Keys map to paths under one root
+folder, and every write is atomic (write to a temporary name, then rename).
 """
 
+from __future__ import annotations
+
+import os
 import shutil
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
-from fastapi import UploadFile
+from starlette.responses import FileResponse, Response
 
-from app.config import settings
+from app.storage.base import ObjectNotFoundError, guess_media_type, validate_key
 
 
 class LocalStorage:
-    """Local file storage backend"""
+    """Store objects as files below a root directory."""
 
-    def __init__(self, base_dir: Optional[Path] = None) -> None:
-        """
-        Initialize local storage
+    name = "local"
 
-        Args:
-            base_dir: Base directory for storage. Uses settings.upload_dir if None.
-        """
-        self.base_dir = base_dir or settings.upload_dir
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
 
-    def save_file(
-        self, content: bytes, filename: str, subdirectory: Optional[str] = None
-    ) -> Path:
-        """
-        Save file to storage
+    def _path(self, key: str) -> Path:
+        path = (self.root / validate_key(key)).resolve()
+        if not path.is_relative_to(self.root):
+            raise ValueError(f"Invalid storage key: {key!r}")
+        return path
 
-        Args:
-            content: File content as bytes
-            filename: Name of the file
-            subdirectory: Optional subdirectory
+    def _atomic_write(self, target: Path, writer: Callable[[Path], object]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Short temporary name: Windows paths are limited to 260 characters.
+        tmp = target.with_name(f".{uuid.uuid4().hex[:12]}.part")
+        try:
+            writer(tmp)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
 
-        Returns:
-            Path to saved file
-        """
-        if subdirectory:
-            dir_path = self.base_dir / subdirectory
-            dir_path.mkdir(parents=True, exist_ok=True)
-        else:
-            dir_path = self.base_dir
+    def put_file(
+        self, key: str, path: Path, content_type: Optional[str] = None
+    ) -> None:
+        self._atomic_write(self._path(key), lambda tmp: shutil.copyfile(path, tmp))
 
-        file_path = dir_path / filename
+    def put_bytes(
+        self, key: str, data: bytes, content_type: Optional[str] = None
+    ) -> None:
+        self._atomic_write(self._path(key), lambda tmp: tmp.write_bytes(data))
 
-        with open(file_path, "wb") as f:
-            f.write(content)
+    def download(self, key: str, dest: Path) -> Path:
+        source = self._path(key)
+        if not source.is_file():
+            raise ObjectNotFoundError(key)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
+        return dest
 
-        return file_path
+    def exists(self, key: str) -> bool:
+        return self._path(key).is_file()
 
-    def save_uploaded_file(
-        self, file: UploadFile, filename: str, subdirectory: Optional[str] = None
-    ) -> Path:
-        """
-        Save uploaded file to storage
+    def delete(self, key: str) -> None:
+        path = self._path(key)
+        if path.is_file():
+            path.unlink()
 
-        Args:
-            file: UploadFile object
-            filename: Name to save the file as
-            subdirectory: Optional subdirectory
+    def delete_prefix(self, prefix: str) -> int:
+        folder = self._path(prefix.rstrip("/"))
+        if not folder.exists():
+            return 0
+        if folder.is_file():
+            folder.unlink()
+            return 1
+        count = sum(1 for item in folder.rglob("*") if item.is_file())
+        shutil.rmtree(folder, ignore_errors=True)
+        return count
 
-        Returns:
-            Path to saved file
-        """
-        if subdirectory:
-            dir_path = self.base_dir / subdirectory
-            dir_path.mkdir(parents=True, exist_ok=True)
-        else:
-            dir_path = self.base_dir
+    def response(
+        self,
+        key: str,
+        *,
+        filename: str,
+        media_type: Optional[str] = None,
+        range_header: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+    ) -> Response:
+        # FileResponse reads the Range header from the request itself.
+        path = self._path(key)
+        if not path.is_file():
+            raise ObjectNotFoundError(key)
+        return FileResponse(
+            path=path,
+            media_type=media_type or guess_media_type(filename),
+            filename=filename,
+            headers=headers,
+        )
 
-        file_path = dir_path / filename
-
-        with open(file_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
-        return file_path
-
-    def read_file(self, filename: str, subdirectory: Optional[str] = None) -> bytes:
-        """
-        Read file from storage
-
-        Args:
-            filename: Name of the file
-            subdirectory: Optional subdirectory
-
-        Returns:
-            File content as bytes
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-        """
-        file_path = self.get_file_path(filename, subdirectory)
-
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        with open(file_path, "rb") as f:
-            return f.read()
-
-    def get_file_path(self, filename: str, subdirectory: Optional[str] = None) -> Path:
-        """
-        Get path to file
-
-        Args:
-            filename: Name of the file
-            subdirectory: Optional subdirectory
-
-        Returns:
-            Path to file
-        """
-        if subdirectory:
-            return self.base_dir / subdirectory / filename
-        return self.base_dir / filename
-
-    def file_exists(self, filename: str, subdirectory: Optional[str] = None) -> bool:
-        """
-        Check if file exists in storage
-
-        Args:
-            filename: Name of the file
-            subdirectory: Optional subdirectory
-
-        Returns:
-            True if file exists, False otherwise
-        """
-        file_path = self.get_file_path(filename, subdirectory)
-        return file_path.exists()
-
-    def delete_file(self, filename: str, subdirectory: Optional[str] = None) -> bool:
-        """
-        Delete file from storage
-
-        Args:
-            filename: Name of the file
-            subdirectory: Optional subdirectory
-
-        Returns:
-            True if file was deleted, False otherwise
-        """
-        file_path = self.get_file_path(filename, subdirectory)
-
-        if file_path.exists():
-            file_path.unlink()
-            return True
-        return False
-
-    def get_file_size(self, filename: str, subdirectory: Optional[str] = None) -> int:
-        """
-        Get file size in bytes
-
-        Args:
-            filename: Name of the file
-            subdirectory: Optional subdirectory
-
-        Returns:
-            File size in bytes
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-        """
-        file_path = self.get_file_path(filename, subdirectory)
-
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        return file_path.stat().st_size
-
-
-# Global storage instance
-storage = LocalStorage()
-
-
-def get_storage() -> LocalStorage:
-    """Get storage instance"""
-    return storage
+    def check(self) -> bool:
+        return self.root.is_dir() and os.access(self.root, os.W_OK)

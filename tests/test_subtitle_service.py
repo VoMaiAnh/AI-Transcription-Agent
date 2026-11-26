@@ -2,7 +2,6 @@ from pathlib import Path
 
 import pytest
 
-from app.config import settings
 from app.models.transcription import TranscriptionSegment
 from app.services.subtitle_service import (
     format_timestamp_srt,
@@ -10,8 +9,10 @@ from app.services.subtitle_service import (
     generate_srt,
     generate_vtt,
     normalize_subtitle_format,
+    save_subtitle,
     write_subtitle_file,
 )
+from app.storage import get_storage
 
 
 def test_timestamp_formatting_rounds_to_nearest_millisecond():
@@ -43,9 +44,8 @@ def test_normalize_subtitle_format_rejects_unknown_format():
         normalize_subtitle_format("ass")
 
 
-def test_write_subtitle_file_persists_output_and_updates_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
-    transcription = {
+def _sample_transcription():
+    return {
         "filename": "unsafe name!.mp4",
         "result": {
             "segments": [
@@ -55,8 +55,24 @@ def test_write_subtitle_file_persists_output_and_updates_cache(tmp_path, monkeyp
         "subtitle_paths": {},
     }
 
-    subtitle_path = write_subtitle_file("abc123", transcription, "srt")
 
-    assert subtitle_path == Path(tmp_path) / "subtitles" / "abc123_unsafe_name.srt"
+def test_save_subtitle_stores_object_and_records_key():
+    transcription = _sample_transcription()
+
+    key, filename, content = save_subtitle("abc123", transcription, "srt")
+
+    assert key == "projects/abc123/subtitles/unsafe_name.srt"
+    assert filename == "unsafe_name.srt"
+    assert content.endswith("Hello there\n")
+    assert transcription["subtitle_paths"]["srt"] == key
+    assert get_storage().exists(key)
+
+
+def test_write_subtitle_file_writes_local_copy_for_ffmpeg(tmp_path):
+    transcription = _sample_transcription()
+
+    subtitle_path = write_subtitle_file("abc123", transcription, tmp_path, "srt")
+
+    assert subtitle_path == Path(tmp_path) / "unsafe_name.srt"
     assert subtitle_path.read_text(encoding="utf-8").endswith("Hello there\n")
-    assert transcription["subtitle_paths"]["srt"] == str(subtitle_path)
+    assert transcription["subtitle_paths"]["srt"] == "projects/abc123/subtitles/unsafe_name.srt"

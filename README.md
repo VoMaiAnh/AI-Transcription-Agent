@@ -107,6 +107,7 @@ Before running this project, ensure you have:
 - **FFmpeg** (Required for audio processing)
 - **Git** (For cloning the repository)
 - **Node.js 18+** (For frontend development)
+- **Docker Desktop** (Runs PostgreSQL and Garage; see [Storage](#storage-postgresql-and-garage))
 
 ## Installation
 
@@ -191,9 +192,37 @@ npm install
 
 ## Configuration
 
+### Storage: PostgreSQL and Garage
+
+SYNCRA keeps archive records in **PostgreSQL** and media files (sources, subtitles, renders, audio) in **Garage**, a self-hosted S3-compatible object store. Both run in Docker.
+
+1. Install and start [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+2. Run the one-time setup from the project root:
+   ```bash
+   python scripts/setup_storage.py --capacity 100G
+   ```
+   It creates `.env` and `deploy/garage/garage.toml` with random secrets, starts both containers, creates the `syncra` bucket and an access key, and saves the key in `.env`. It is safe to run again.
+3. If you have an archive from an older version in `uploads/`, copy it over:
+   ```bash
+   python scripts/migrate_legacy_archive.py --dry-run   # preview
+   python scripts/migrate_legacy_archive.py
+   ```
+   The migration never changes `uploads/`. Delete that folder yourself once the app works with the migrated data.
+4. After a reboot, start the containers with `docker compose up -d`.
+
+`http://localhost:8000/health` reports whether the database and storage are reachable.
+
+**Without Docker**, set these in `.env` to use SQLite and a local folder instead:
+
+```env
+DATABASE_URL=sqlite:///./uploads/syncra.db
+STORAGE_BACKEND=local
+LOCAL_STORAGE_DIR=./uploads/storage
+```
+
 ### Environment Variables
 
-Create a `.env` file in the project root:
+`scripts/setup_storage.py` writes a complete `.env`. The main settings are:
 
 ```env
 # STT Model Configuration
@@ -207,12 +236,25 @@ TTS_MODEL=Supertone/supertonic-3
 
 # Application settings
 MAX_FILE_SIZE=52428800
-UPLOAD_DIR=./uploads
 
 # Server settings
 HOST=0.0.0.0
 PORT=8000
 DEBUG=true
+
+# Archive records
+DATABASE_URL=postgresql+psycopg://syncra:<password>@localhost:5432/syncra
+
+# Media files (Garage)
+STORAGE_BACKEND=s3
+S3_ENDPOINT_URL=http://localhost:3900
+S3_REGION=garage
+S3_BUCKET=syncra
+S3_ACCESS_KEY_ID=<written by setup script>
+S3_SECRET_ACCESS_KEY=<written by setup script>
+
+# Optional: scratch folder for running jobs (defaults to the system temp dir)
+# WORK_DIR=
 ```
 
 ### FFmpeg Path Configuration (Windows Only)

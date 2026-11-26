@@ -3,7 +3,6 @@ Transcription Router
 Handles audio/video transcription endpoints using Whisper or Parakeet models
 """
 
-from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import (
@@ -12,35 +11,38 @@ from fastapi import (
     UploadFile,
     Form,
     HTTPException,
-    BackgroundTasks,
     Query,
+    Request,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 
 from app.models.transcription import (
     STTModelsResponse,
     TranslationModelsResponse,
 )
-from app.services.transcription_service import (
+from app.records import (
+    delete_transcription_record,
+    save_transcription,
     transcription_cache,
-    process_transcription,
-    safe_remove_file,
+)
+from app.services.transcription_service import (
     get_available_models,
-    persist_transcription_cache,
+    process_transcription,
 )
 from app.services.subtitle_service import (
     ORIGINAL_TRACK,
     get_subtitle_media_type,
     normalize_track_language,
-    write_subtitle_file,
+    save_subtitle,
 )
 from app.services.media_service import (
     TranslationNotConfiguredError,
     create_dubbed_subtitled_video,
     create_dubbed_video,
     create_subtitled_video,
-    get_video_media_type,
 )
+from app.storage import ObjectNotFoundError, get_storage, guess_media_type, keys
+from app.storage.base import content_disposition
 from app.services.tts_service import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE
 from app.services.translation_service import (
     DEFAULT_TRANSLATION_MODEL,
@@ -59,55 +61,33 @@ router = APIRouter(prefix="/api/v1", tags=["transcription"])
 
 
 def _get_transcription_or_404(transcription_id: str) -> dict[str, Any]:
-    """Return a cached transcription or raise 404."""
-    if transcription_id not in transcription_cache:
+    """Return a stored transcription record or raise 404."""
+    transcription = transcription_cache.get(transcription_id)
+    if transcription is None:
         raise HTTPException(status_code=404, detail="Transcription not found")
-    return transcription_cache[transcription_id]
+    return transcription
 
 
-def _remove_transcription_artifacts(transcription: dict[str, Any]) -> None:
-    """Remove retained source/subtitle/media files for a deleted transcription."""
-    paths = []
-    if transcription.get("source_path"):
-        paths.append(transcription["source_path"])
-    paths.extend(transcription.get("subtitle_paths", {}).values())
-    paths.extend(transcription.get("media_paths", {}).values())
-    for translation in (transcription.get("translations") or {}).values():
-        if translation.get("tts_audio_path"):
-            paths.append(translation["tts_audio_path"])
-
-    for path in paths:
-        safe_remove_file(str(path))
-
-
-def _file_response_for_path(
-    path_value: str, filename: Optional[str] = None
-) -> FileResponse:
-    """Return a file response for a retained source or rendered media path."""
-    path = Path(path_value)
-    if not path.exists() or not path.is_file():
+def _stored_file_response(
+    key: str,
+    filename: Optional[str] = None,
+    request: Optional[Request] = None,
+    headers: Optional[dict[str, str]] = None,
+) -> Response:
+    """Stream a stored file, honouring byte ranges so media players can seek."""
+    name = filename or keys.key_filename(key)
+    try:
+        return get_storage().response(
+            key,
+            filename=name,
+            media_type=guess_media_type(name),
+            range_header=request.headers.get("range") if request else None,
+            headers={"Cache-Control": "no-store", **(headers or {})},
+        )
+    except (ObjectNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=410, detail="Requested media file is no longer available"
-        )
-
-    media_types = {
-        ".mp3": "audio/mpeg",
-        ".wav": "audio/wav",
-        ".flac": "audio/flac",
-        ".ogg": "audio/ogg",
-        ".m4a": "audio/mp4",
-        ".aac": "audio/aac",
-        ".webm": "video/webm",
-        ".mov": "video/quicktime",
-    }
-    media_type = media_types.get(path.suffix.lower(), get_video_media_type(path))
-
-    return FileResponse(
-        path=path,
-        media_type=media_type,
-        filename=filename or path.name,
-        headers={"Cache-Control": "no-store"},
-    )
+        ) from exc
 
 
 @router.get("/models", response_model=STTModelsResponse)
@@ -138,7 +118,6 @@ async def list_translation_models() -> TranslationModelsResponse:
 
 @router.post("/transcribe")
 async def transcribe(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Audio or video file to transcribe"),
     language: Optional[str] = Form(
         None, description="Language code (e.g., 'en', 'zh', 'es')"
@@ -165,17 +144,9 @@ async def transcribe(
     - Precise timestamps, ideal for subtitle generation
     - CPU-optimized with ONNX Runtime
     """
-    (
-        transcription_id,
-        transcription_data,
-        files_to_cleanup,
-    ) = await process_transcription(
+    transcription_id, transcription_data, _ = await process_transcription(
         file=file, language=language, model=model, task=task
     )
-
-    # Schedule files for cleanup
-    for f in files_to_cleanup:
-        background_tasks.add_task(safe_remove_file, f)
 
     result = transcription_data["result"]
 
@@ -200,31 +171,31 @@ async def get_transcription(transcription_id: str) -> dict[str, Any]:
 
 
 @router.get("/transcription/{transcription_id}/source")
-async def get_transcription_source(transcription_id: str) -> FileResponse:
+async def get_transcription_source(transcription_id: str, request: Request) -> Response:
     """Stream the retained source media for a transcription."""
     transcription = _get_transcription_or_404(transcription_id)
-    source_path = transcription.get("source_path")
-    if not source_path:
+    source_key = transcription.get("source_path")
+    if not source_key:
         raise HTTPException(
             status_code=404,
             detail="Source media is not available for this transcription",
         )
-    return _file_response_for_path(source_path, transcription.get("filename"))
+    return _stored_file_response(source_key, transcription.get("filename"), request)
 
 
 @router.get("/transcription/{transcription_id}/media/{media_key}")
 async def get_transcription_media(
-    transcription_id: str, media_key: str
-) -> FileResponse:
+    transcription_id: str, media_key: str, request: Request
+) -> Response:
     """Stream a rendered media artifact, such as subtitled or dubbed video."""
     transcription = _get_transcription_or_404(transcription_id)
     media_paths = transcription.get("media_paths", {})
-    media_path = media_paths.get(media_key)
-    if not media_path:
+    stored_key = media_paths.get(media_key)
+    if not stored_key:
         raise HTTPException(
             status_code=404, detail=f"Media artifact '{media_key}' is not available"
         )
-    return _file_response_for_path(media_path)
+    return _stored_file_response(stored_key, request=request)
 
 
 @router.post("/transcription/{transcription_id}/translate")
@@ -246,7 +217,7 @@ async def translate_transcription_route(
             target_language=target_language,
             model_name=model,
         )
-        persist_transcription_cache()
+        save_transcription(transcription)
     except TranslationBackendUnavailableError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     except ValueError as exc:
@@ -283,7 +254,7 @@ async def generate_translated_tts_route(
             speed=speed,
             replace_existing=replace_existing,
         )
-        persist_transcription_cache()
+        save_transcription(transcription)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -295,7 +266,9 @@ async def generate_translated_tts_route(
 
 
 @router.get("/transcription/{transcription_id}/translation/{language}/audio")
-async def get_translation_audio(transcription_id: str, language: str) -> FileResponse:
+async def get_translation_audio(
+    transcription_id: str, language: str, request: Request
+) -> Response:
     """Stream generated translated TTS audio for a saved translation."""
     transcription = _get_transcription_or_404(transcription_id)
 
@@ -308,29 +281,26 @@ async def get_translation_audio(transcription_id: str, language: str) -> FileRes
     if not translation or not translation.get("tts_audio_path"):
         raise HTTPException(status_code=404, detail="Translated audio is not available")
 
-    return _file_response_for_path(
+    return _stored_file_response(
         translation["tts_audio_path"],
         f"{transcription_id}_translation_{target}.wav",
+        request,
     )
 
 
 @router.delete("/transcription/{transcription_id}")
 async def delete_transcription(transcription_id: str) -> dict[str, str]:
-    """Delete a transcription result"""
-    transcription = _get_transcription_or_404(transcription_id)
-    _remove_transcription_artifacts(transcription)
-    del transcription_cache[transcription_id]
-    persist_transcription_cache()
+    """Delete a transcription and every file stored for it"""
+    _get_transcription_or_404(transcription_id)
+    delete_transcription_record(transcription_id)
     return {"message": "Transcription deleted", "id": transcription_id}
 
 
 @router.get("/list")
 async def list_transcriptions() -> dict[str, Any]:
-    """List all transcriptions in cache"""
-    return {
-        "transcriptions": list(transcription_cache.values()),
-        "total": len(transcription_cache),
-    }
+    """List all transcriptions, newest first"""
+    transcriptions = transcription_cache.all()
+    return {"transcriptions": transcriptions, "total": len(transcriptions)}
 
 
 @router.get("/subtitle/{transcription_id}")
@@ -338,9 +308,12 @@ async def get_subtitle(
     transcription_id: str,
     format: str = Query("srt", description="Subtitle format: srt or vtt"),
     language: str = Query("original", description="Subtitle track language"),
-) -> FileResponse:
+) -> Response:
     """
     Download subtitle file for a transcription
+
+    The generated file is also saved to storage and recorded on the
+    transcription.
 
     Args:
         transcription_id: ID of the transcription
@@ -350,21 +323,21 @@ async def get_subtitle(
     transcription = _get_transcription_or_404(transcription_id)
 
     try:
-        subtitle_path = write_subtitle_file(
+        _key, filename, content = save_subtitle(
             transcription_id,
             transcription,
             format,
             language=language,
         )
-        persist_transcription_cache()
+        save_transcription(transcription)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=subtitle_path,
+    return Response(
+        content=content.encode("utf-8"),
         media_type=get_subtitle_media_type(format),
-        filename=subtitle_path.name,
         headers={
+            "Content-Disposition": content_disposition(filename),
             "X-Transcription-ID": transcription_id,
             "X-Track-Language": normalize_track_language(language),
         },
@@ -376,7 +349,7 @@ async def post_subtitle(
     transcription_id: str,
     format: str = Form("srt", description="Subtitle format: srt or vtt"),
     language: str = Form("original", description="Subtitle track language"),
-) -> FileResponse:
+) -> Response:
     """Backward-compatible subtitle download endpoint for older clients."""
     return await get_subtitle(
         transcription_id=transcription_id,
@@ -391,7 +364,7 @@ async def embed_subtitle_in_video(
     mode: str = Form("soft", description="Subtitle mode: soft or hard"),
     format: str = Form("srt", description="Subtitle format: srt or vtt"),
     language: str = Form("original", description="Subtitle track language"),
-) -> FileResponse:
+) -> Response:
     """
     Generate a video with subtitles embedded.
 
@@ -409,8 +382,8 @@ async def embed_subtitle_in_video(
         }
         if normalize_track_language(language) != ORIGINAL_TRACK:
             kwargs["language"] = language
-        output_path = create_subtitled_video(**kwargs)
-        persist_transcription_cache()
+        output_key = create_subtitled_video(**kwargs)
+        save_transcription(transcription)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except ValueError as exc:
@@ -418,10 +391,8 @@ async def embed_subtitle_in_video(
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=output_path,
-        media_type=get_video_media_type(Path(output_path)),
-        filename=Path(output_path).name,
+    return _stored_file_response(
+        output_key,
         headers={
             "X-Transcription-ID": transcription_id,
             "X-Subtitle-Mode": mode,
@@ -455,7 +426,7 @@ async def dub_video(
     whisper_model: str = Form(
         "whisper-base", description="Whisper model for optional English translation"
     ),
-) -> FileResponse:
+) -> Response:
     """
     Generate a dubbed video by synthesizing timestamp-aligned speech per segment.
     """
@@ -467,7 +438,7 @@ async def dub_video(
         )
 
     try:
-        output_path = create_dubbed_video(
+        output_key = create_dubbed_video(
             transcription_id=transcription_id,
             transcription=transcription,
             language=language,
@@ -479,7 +450,7 @@ async def dub_video(
             original_volume=original_volume,
             whisper_model=whisper_model,
         )
-        persist_transcription_cache()
+        save_transcription(transcription)
     except TranslationNotConfiguredError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -489,10 +460,8 @@ async def dub_video(
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=output_path,
-        media_type=get_video_media_type(Path(output_path)),
-        filename=Path(output_path).name,
+    return _stored_file_response(
+        output_key,
         headers={
             "X-Transcription-ID": transcription_id,
             "X-Track-Language": normalize_track_language(language),
@@ -527,7 +496,7 @@ async def dub_and_subtitle_video(
     whisper_model: str = Form(
         "whisper-base", description="Whisper model for optional English translation"
     ),
-) -> FileResponse:
+) -> Response:
     """Generate one final video containing both dubbing and subtitles."""
     transcription = _get_transcription_or_404(transcription_id)
 
@@ -537,7 +506,7 @@ async def dub_and_subtitle_video(
         )
 
     try:
-        output_path = create_dubbed_subtitled_video(
+        output_key = create_dubbed_subtitled_video(
             transcription_id=transcription_id,
             transcription=transcription,
             language=language,
@@ -551,7 +520,7 @@ async def dub_and_subtitle_video(
             original_volume=original_volume,
             whisper_model=whisper_model,
         )
-        persist_transcription_cache()
+        save_transcription(transcription)
     except TranslationNotConfiguredError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -561,10 +530,8 @@ async def dub_and_subtitle_video(
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return FileResponse(
-        path=output_path,
-        media_type=get_video_media_type(Path(output_path)),
-        filename=Path(output_path).name,
+    return _stored_file_response(
+        output_key,
         headers={
             "X-Transcription-ID": transcription_id,
             "X-Track-Language": normalize_track_language(language),

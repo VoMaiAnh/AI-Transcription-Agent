@@ -5,6 +5,11 @@ python-multipart>=0.0.9
 pydantic>=2.0.0
 pydantic-settings>=2.0.0
 
+# Archive records (PostgreSQL) and media storage (Garage / S3)
+sqlalchemy>=2.0.30
+psycopg[binary]>=3.2
+boto3>=1.34
+
 # Audio processing
 pydub==0.25.1
 soundfile==0.12.1
@@ -32,4 +37,5 @@ aiofiles>=23.2.1
 scipy>=1.10.0
 pytest>=8.0.0
 httpx>=0.26.0
+moto[s3]>=5.0
 pre-commit>=4.0.0

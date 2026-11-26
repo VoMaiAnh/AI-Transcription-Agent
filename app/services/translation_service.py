@@ -4,7 +4,6 @@ Translation service for timestamp-preserving transcript translation.
 
 import io
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 import numpy as np
@@ -23,6 +22,8 @@ from app.services.tts_service import (
     normalize_language_code as normalize_tts_language_code,
     synthesize_audio,
 )
+from app.storage import get_storage, keys
+from app.storage.workspace import workspace
 
 
 DEFAULT_TRANSLATION_MODEL = settings.TRANSLATION_MODEL
@@ -409,11 +410,6 @@ def _fit_audio_to_duration(audio: AudioSegment, target_ms: int) -> AudioSegment:
     return audio
 
 
-def _translation_audio_path(transcription_id: str, language: str) -> Path:
-    """Return the stable saved translated audio path."""
-    return settings.tts_output_dir / f"{transcription_id}_translation_{language}.wav"
-
-
 def generate_translation_tts_audio(
     transcription_id: str,
     transcription: dict[str, Any],
@@ -429,8 +425,9 @@ def generate_translation_tts_audio(
     if not translation:
         raise ValueError(f"No saved translation for language '{target}'")
 
+    storage = get_storage()
     existing_audio = translation.get("tts_audio_path")
-    if existing_audio and Path(str(existing_audio)).exists() and not replace_existing:
+    if existing_audio and not replace_existing and storage.exists(str(existing_audio)):
         return translation
 
     segments = [
@@ -471,11 +468,15 @@ def generate_translation_tts_audio(
             position=int(segment.start * 1000),
         )
 
-    audio_path = _translation_audio_path(transcription_id, target)
-    audio_path.parent.mkdir(parents=True, exist_ok=True)
-    audio_track.export(audio_path, format="wav")
+    # Stored under the project, not the TTS folder, so it can never show up as
+    # a TTS history entry (bug C3).
+    audio_key = keys.translation_audio_key(transcription_id, target)
+    with workspace("translation-audio-") as work:
+        audio_path = work / keys.key_filename(audio_key)
+        audio_track.export(audio_path, format="wav")
+        storage.put_file(audio_key, audio_path, content_type="audio/wav")
 
-    translation["tts_audio_path"] = str(audio_path)
+    translation["tts_audio_path"] = audio_key
     translation["tts_voice"] = voice
     translation["tts_model"] = tts_model
     translation["tts_speed"] = speed

@@ -2,7 +2,10 @@
 Application configuration using pydantic-settings
 """
 
+import tempfile
 from pathlib import Path
+from typing import Literal, Optional
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -39,7 +42,28 @@ class Settings(BaseSettings):
 
     # File settings
     MAX_FILE_SIZE: int = 52428800  # 50MB in bytes
+    # Legacy folder for the pre-database archive. Only the migration script and
+    # the "local" storage backend default read from it now.
     UPLOAD_DIR: Path = Path("./uploads")
+
+    # Database (archive records). PostgreSQL in normal use; any SQLAlchemy URL
+    # works, e.g. "sqlite:///./uploads/syncra.db" for a quick local run.
+    DATABASE_URL: str = "postgresql+psycopg://syncra:syncra@localhost:5432/syncra"
+
+    # Object storage (media files). "s3" targets Garage or any S3-compatible
+    # service; "local" keeps files in LOCAL_STORAGE_DIR (tests, offline dev).
+    STORAGE_BACKEND: Literal["s3", "local"] = "s3"
+    S3_ENDPOINT_URL: Optional[str] = "http://localhost:3900"
+    S3_REGION: str = "garage"
+    S3_BUCKET: str = "syncra"
+    S3_ACCESS_KEY_ID: str = ""
+    S3_SECRET_ACCESS_KEY: str = ""
+    LOCAL_STORAGE_DIR: Optional[Path] = None
+
+    # Scratch space for FFmpeg/Whisper while a job runs. Every job gets its own
+    # temporary folder that is deleted when the job ends; nothing permanent
+    # lives here.
+    WORK_DIR: Optional[Path] = None
 
     # CORS settings
     CORS_ORIGINS: list[str] = ["*"]
@@ -61,37 +85,23 @@ class Settings(BaseSettings):
 
     @property
     def upload_dir(self) -> Path:
-        """Get upload directory, creating it if it doesn't exist"""
+        """Get the legacy upload directory, creating it if it doesn't exist."""
         self.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         return self.UPLOAD_DIR
 
     @property
-    def tts_output_dir(self) -> Path:
-        """Get TTS output directory"""
-        tts_dir = self.upload_dir / "tts"
-        tts_dir.mkdir(parents=True, exist_ok=True)
-        return tts_dir
+    def local_storage_dir(self) -> Path:
+        """Root folder for the "local" storage backend."""
+        root = self.LOCAL_STORAGE_DIR or (self.UPLOAD_DIR / "storage")
+        root.mkdir(parents=True, exist_ok=True)
+        return root
 
     @property
-    def source_media_dir(self) -> Path:
-        """Get directory for retained uploaded source media"""
-        source_dir = self.upload_dir / "sources"
-        source_dir.mkdir(parents=True, exist_ok=True)
-        return source_dir
-
-    @property
-    def subtitle_output_dir(self) -> Path:
-        """Get directory for generated subtitle files"""
-        subtitle_dir = self.upload_dir / "subtitles"
-        subtitle_dir.mkdir(parents=True, exist_ok=True)
-        return subtitle_dir
-
-    @property
-    def media_output_dir(self) -> Path:
-        """Get directory for generated video outputs"""
-        media_dir = self.upload_dir / "media"
-        media_dir.mkdir(parents=True, exist_ok=True)
-        return media_dir
+    def work_dir(self) -> Path:
+        """Root folder for per-job scratch directories."""
+        root = self.WORK_DIR or (Path(tempfile.gettempdir()) / "syncra-work")
+        root.mkdir(parents=True, exist_ok=True)
+        return root
 
 
 # Global settings instance

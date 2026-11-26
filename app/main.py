@@ -8,6 +8,9 @@ AI Transcription & TTS API
 python -X utf8 -m app.main
 """
 
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +20,26 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.db import check_db, init_db
 from app.routers import transcription, tts
 from app.services.tts_service import get_available_models as get_available_tts_models
+from app.storage import get_storage
+
+logger = logging.getLogger("syncra")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Create database tables and check storage before serving requests."""
+    init_db()
+    storage = get_storage()
+    if not storage.check():
+        logger.warning(
+            "Storage backend '%s' is not reachable. Check the Garage container "
+            "and the S3_* settings in .env (see docs/IMPROVEMENT_PLAN.md).",
+            storage.name,
+        )
+    yield
 
 
 def create_app() -> FastAPI:
@@ -58,6 +79,7 @@ def create_app() -> FastAPI:
 - Dedicated Subtitle Generator tab for precise timestamps
         """,
         version=settings.APP_VERSION,
+        lifespan=lifespan,
     )
 
     # CORS Middleware
@@ -108,10 +130,14 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/health")
-    async def health_check() -> dict[str, Any]:
-        """Health check endpoint"""
+    def health_check() -> dict[str, Any]:
+        """Health check endpoint, including database and storage reachability"""
+        storage = get_storage()
+        checks = {"database": check_db(), "storage": storage.check()}
         return {
-            "status": "healthy",
+            "status": "healthy" if all(checks.values()) else "degraded",
+            "checks": checks,
+            "storage_backend": storage.name,
             "device": settings.DEVICE,
             "app": {"name": settings.APP_NAME, "version": settings.APP_VERSION},
             "stt": {
@@ -158,7 +184,8 @@ def main() -> None:
     for model in get_available_tts_models():
         print(f"  {model.id}")
     print("")
-    print(f"Upload directory: {settings.upload_dir}")
+    print(f"Storage backend: {settings.STORAGE_BACKEND}")
+    print(f"Database: {settings.DATABASE_URL.split('@')[-1]}")
     print(f"API available at: http://localhost:{settings.PORT}")
     print(f"Docs available at: http://localhost:{settings.PORT}/docs")
 

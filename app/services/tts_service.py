@@ -2,21 +2,23 @@
 TTS (Text-to-Speech) service for text to audio synthesis.
 """
 
-import json
 import os
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
 import numpy as np
 import scipy.io.wavfile as wavfile
 
-from app.config import settings
 from app.models.tts import (
     TTSCacheEntry,
     TTSModelInfo,
     TTSVoiceInfo,
 )
+from app.records import tts_cache
+from app.storage import get_storage, keys
+from app.storage.workspace import workspace
 
 
 DEFAULT_TTS_MODEL = "Supertone/supertonic-3"
@@ -175,70 +177,11 @@ VOICE_OPTIONS: dict[str, TTSVoiceConfig] = {
     for voice_id in SUPERTONIC_VOICES
 }
 
-tts_cache: dict[str, TTSCacheEntry] = {}
-TTS_INDEX_PATH = settings.upload_dir / "tts_index.json"
 TTS_MODEL_CACHE: dict[str, TTSModelRuntime] = {}
 
 
 class TTSBackendUnavailableError(RuntimeError):
     """Raised when a configured TTS backend is not installed or configured."""
-
-
-def persist_tts_cache() -> None:
-    """Persist TTS metadata so Archive survives backend restarts."""
-    TTS_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = TTS_INDEX_PATH.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps(
-            [entry.model_dump() for entry in tts_cache.values()],
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    tmp_path.replace(TTS_INDEX_PATH)
-
-
-def load_tts_cache() -> None:
-    """Load persisted TTS metadata, falling back to saved WAV/MP3 files."""
-    tts_cache.clear()
-
-    if TTS_INDEX_PATH.exists():
-        try:
-            entries = json.loads(TTS_INDEX_PATH.read_text(encoding="utf-8"))
-            for entry in entries:
-                if isinstance(entry, dict) and entry.get("id"):
-                    tts_cache[entry["id"]] = TTSCacheEntry(**entry)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            tts_cache.clear()
-
-    recovered_any = False
-    for audio_path in settings.tts_output_dir.iterdir():
-        if not audio_path.is_file() or audio_path.suffix.lower() not in {
-            ".wav",
-            ".mp3",
-        }:
-            continue
-        tts_id = audio_path.stem
-        if tts_id in tts_cache:
-            continue
-        tts_cache[tts_id] = TTSCacheEntry(
-            id=tts_id,
-            text=f"Recovered TTS audio: {audio_path.name}",
-            model="Recovered from uploads",
-            voice="unknown",
-            speed=1.0,
-            pitch=1.0,
-            language=None,
-            instruction=None,
-            duration=0,
-            sample_rate=0,
-            created_at=datetime.fromtimestamp(audio_path.stat().st_mtime).isoformat(),
-        )
-        recovered_any = True
-
-    if recovered_any or not TTS_INDEX_PATH.exists():
-        persist_tts_cache()
 
 
 def normalize_language_code(language: Optional[str]) -> str:
@@ -435,10 +378,10 @@ def save_audio_to_file(
     audio_data: np.ndarray,
     sample_rate: int,
     tts_id: str,
+    output_dir: Path,
     output_format: str = "wav",
 ) -> str:
-    """Save audio data to a WAV or MP3 file."""
-    output_dir = settings.tts_output_dir
+    """Save audio data to a WAV or MP3 file inside ``output_dir``."""
     file_path = output_dir / f"{tts_id}.{output_format}"
     safe_audio = np.nan_to_num(audio_data, nan=0.0, posinf=0.0, neginf=0.0)
     if safe_audio.size == 0 or float(np.max(np.abs(safe_audio))) < 0.001:
@@ -546,15 +489,22 @@ async def process_tts(
         instruction=instruction,
     )
 
-    file_path = save_audio_to_file(
-        audio_data=audio_data,
-        sample_rate=sample_rate,
-        tts_id=tts_id,
-        output_format=output_format,
-    )
+    with workspace("tts-") as work:
+        file_path = save_audio_to_file(
+            audio_data=audio_data,
+            sample_rate=sample_rate,
+            tts_id=tts_id,
+            output_dir=work,
+            output_format=output_format,
+        )
+        audio_bytes = Path(file_path).read_bytes()
 
-    with open(file_path, "rb") as audio_file:
-        audio_bytes = audio_file.read()
+    file_key = keys.tts_key(tts_id, output_format)
+    get_storage().put_bytes(
+        file_key,
+        audio_bytes,
+        content_type="audio/wav" if output_format == "wav" else "audio/mpeg",
+    )
 
     tts_cache[tts_id] = TTSCacheEntry(
         id=tts_id,
@@ -568,10 +518,8 @@ async def process_tts(
         duration=duration,
         sample_rate=sample_rate,
         created_at=datetime.now().isoformat(),
+        file_key=file_key,
+        output_format=cast(Any, output_format),
     )
-    persist_tts_cache()
 
     return tts_id, audio_bytes, duration, sample_rate
-
-
-load_tts_cache()

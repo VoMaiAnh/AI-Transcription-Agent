@@ -1,8 +1,5 @@
-from pathlib import Path
-
-from app.config import settings
 from app.services import translation_service
-from app.services.subtitle_service import write_subtitle_file
+from app.services.subtitle_service import save_subtitle
 
 
 def test_translate_transcription_preserves_segment_timing(monkeypatch):
@@ -40,8 +37,7 @@ def test_translate_transcription_preserves_segment_timing(monkeypatch):
     assert transcription["translations"]["es"] is translation
 
 
-def test_translated_subtitle_uses_saved_translation(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+def test_translated_subtitle_uses_saved_translation():
     transcription = {
         "filename": "sample.mp4",
         "result": {
@@ -64,8 +60,9 @@ def test_translated_subtitle_uses_saved_translation(tmp_path, monkeypatch):
         "subtitle_paths": {},
     }
 
-    subtitle_path = write_subtitle_file("tx1", transcription, "srt", language="es")
+    key, filename, content = save_subtitle("tx1", transcription, "srt", language="es")
 
-    assert subtitle_path == Path(tmp_path) / "subtitles" / "tx1_sample_es.srt"
-    assert "Hola" in subtitle_path.read_text(encoding="utf-8")
-    assert transcription["subtitle_paths"]["es_srt"] == str(subtitle_path)
+    assert key == "projects/tx1/subtitles/sample_es.srt"
+    assert filename == "sample_es.srt"
+    assert "Hola" in content
+    assert transcription["subtitle_paths"]["es_srt"] == key
