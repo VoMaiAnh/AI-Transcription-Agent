@@ -4,6 +4,7 @@ TTS (Text-to-Speech) service for text to audio synthesis.
 
 import os
 import uuid
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
@@ -99,7 +100,6 @@ SUPERTONIC_LANGUAGES = [
 ]
 
 LANGUAGE_ALIASES = {
-    "auto": "na",
     "unknown": "na",
     "fallback": "na",
     "eng": "en",
@@ -195,15 +195,79 @@ def normalize_language_code(language: Optional[str]) -> str:
     return normalized if normalized in SUPERTONIC_LANGUAGES else "na"
 
 
+# Unicode blocks used to find a text's dominant writing system.
+_SCRIPT_RANGES: list[tuple[str, list[tuple[int, int]]]] = [
+    ("ko", [(0xAC00, 0xD7AF), (0x1100, 0x11FF), (0x3130, 0x318F)]),  # Hangul
+    ("ja", [(0x3040, 0x30FF)]),  # Hiragana and Katakana
+    ("han", [(0x4E00, 0x9FFF)]),  # Chinese characters (also used in Japanese)
+    ("ar", [(0x0600, 0x06FF), (0x0750, 0x077F)]),  # Arabic
+    ("hi", [(0x0900, 0x097F)]),  # Devanagari
+    ("el", [(0x0370, 0x03FF)]),  # Greek
+    ("cyrillic", [(0x0400, 0x04FF)]),
+    ("latin", [(0x41, 0x5A), (0x61, 0x7A), (0xC0, 0x24F), (0x1E00, 0x1EFF)]),
+]
+_UKRAINIAN_LETTERS = set("\u0456\u0457\u0454\u0491\u0406\u0407\u0404\u0490")
+# Letters used only by Vietnamese among Supertonic's Latin-script languages.
+_VIETNAMESE_LETTERS = set("\u01a1\u01b0\u01a0\u01af") | {
+    chr(cp) for cp in range(0x1EA0, 0x1EFA)
+}
+
+# Language inputs that ask for detection instead of naming a language.
+AUTO_DETECT_VALUES = {"", "auto", "auto-detect", "autodetect", "detect"}
+
+
+def _script_of(char: str) -> Optional[str]:
+    code_point = ord(char)
+    for script, ranges in _SCRIPT_RANGES:
+        if any(low <= code_point <= high for low, high in ranges):
+            return script
+    return None
+
+
 def detect_language(text: str) -> str:
-    """Best-effort language detection for choosing a Supertonic language code."""
-    if any("\uac00" <= c <= "\ud7af" for c in text):
-        return "ko"
-    if any("\u3040" <= c <= "\u30ff" for c in text):
-        return "ja"
-    if any("\u4e00" <= c <= "\u9fff" for c in text):
+    """
+    Best-effort language detection for choosing a Supertonic language code.
+
+    Picks the writing system most of the letters belong to, so one foreign
+    word does not flip the whole text. It cannot tell Latin-script languages
+    such as Spanish or German apart, so those fall back to English unless the
+    text contains letters used only by Vietnamese. Chinese is not supported by
+    Supertonic and maps to the "na" fallback.
+    """
+    counts: Counter[str] = Counter()
+    for char in text:
+        script = _script_of(char)
+        if script:
+            counts[script] += 1
+    if not counts:
+        return DEFAULT_TTS_LANGUAGE
+
+    # Japanese mixes kana with Chinese characters; any kana means Japanese.
+    if counts["ja"] and counts["han"]:
+        counts["ja"] += counts.pop("han")
+
+    script = counts.most_common(1)[0][0]
+    if script == "cyrillic":
+        return "uk" if any(char in _UKRAINIAN_LETTERS for char in text) else "ru"
+    if script == "latin":
+        if any(char in _VIETNAMESE_LETTERS for char in text):
+            return "vi"
+        return DEFAULT_TTS_LANGUAGE
+    if script == "han":
         return "na"
-    return DEFAULT_TTS_LANGUAGE
+    return script
+
+
+def resolve_language(language: Optional[str], text: str) -> str:
+    """
+    Turn the requested language into a Supertonic code (fix for bug C5).
+
+    An empty value or "auto" detects the language from the text; anything
+    else is normalized, so an explicit choice always wins over detection.
+    """
+    if (language or "").strip().lower() in AUTO_DETECT_VALUES:
+        return detect_language(text)
+    return normalize_language_code(language)
 
 
 def get_model_family(model_name: str) -> str:
@@ -329,9 +393,7 @@ def synthesize_audio(
     """
     from fastapi import HTTPException
 
-    normalized_language = (
-        normalize_language_code(language) if language else detect_language(text)
-    )
+    normalized_language = resolve_language(language, text)
     normalized_voice = (voice or "").strip() or DEFAULT_TTS_VOICE
     if not is_voice_compatible(model_name or DEFAULT_TTS_MODEL, normalized_voice):
         normalized_voice = DEFAULT_TTS_VOICE
@@ -475,7 +537,9 @@ async def process_tts(
     if model not in TTS_MODELS:
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
 
-    normalized_language = normalize_language_code(language)
+    # Empty or "auto" detects from the text instead of defaulting to English
+    # (bug C5). The resolved code is also what the history entry records.
+    normalized_language = resolve_language(language, normalized_text)
     normalized_voice = (voice or "").strip() or DEFAULT_TTS_VOICE
     if not is_voice_compatible(model, normalized_voice):
         normalized_voice = DEFAULT_TTS_VOICE

@@ -1034,6 +1034,8 @@ export function LiveEditorPage() {
                 value={ttsLanguage}
                 onChange={(event) => setTtsLanguage(event.target.value)}
               >
+                {/* Empty value: the backend detects the language from the text. */}
+                <option value="">Auto-detect</option>
                 {(selectedTtsModel?.languages || ["EN"]).map((item) => (
                   <option key={item} value={item}>
                     {item}

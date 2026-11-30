@@ -25,7 +25,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C2 | **Fixed 2026-11-26 (see section 8).** Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
 | C3 | **Fixed 2026-11-26, completed 2026-11-30 with regression tests and legacy-data repair (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
 | C4 | **Fixed 2026-11-30 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
-| C5 | TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py:532](../app/services/tts_service.py#L532) | Korean or Japanese text with no language set is spoken with English rules. |
+| C5 | **Fixed 2026-11-30 (see section 8).** TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py](../app/services/tts_service.py) | Korean or Japanese text with no language set is spoken with English rules. |
 | C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
 | C7 | Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py:89](../app/main.py#L89) | The built app fails on refresh or on shared links. |
 | C8 | `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [main.py:110](../app/main.py#L110) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
@@ -110,6 +110,8 @@ Existing translated audio keeps working, because the index stores each file's fu
 4. In `/tts/list`, use `model_dump(exclude={"file_path"})` so server paths are not sent to the browser.
 
 #### C5. TTS auto-detect never runs
+
+**Status: done.** Implemented with a shared `resolve_language()` instead of the inline condition below. "auto" also no longer maps to the unknown-language fallback, and detection now picks the dominant writing system. See section 8.
 
 In `process_tts`, pass "no language" through instead of defaulting to English:
 
@@ -605,3 +607,52 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 - The 15 legacy "recovered" TTS entries play once migrated, because their files are copied. Legacy entries whose file was never found have no audio and show no Play button.
 - The Dashboard still lists TTS results without playback.
+
+### 2026-11-30: C5 fixed, TTS language auto-detection
+
+**Summary.** Text-to-speech with no language, or with "Auto", now detects the language from the text instead of always using English. An explicit language always wins. Detection also became more reliable. Nothing is committed yet.
+
+#### Causes found
+
+1. **The request handler forced English.** `process_tts` normalized an empty language to `"en"` before `synthesize_audio` could detect anything.
+2. **"Auto" did not mean detect.** The alias table mapped `"auto"` to `"na"`, Supertonic's unknown-language fallback, even though the route documents "Auto/empty for auto-detection".
+3. **Detection was weak.** A single Korean, Japanese or Chinese character anywhere decided the language, so English text containing one Korean word was read as Korean. Arabic, Cyrillic, Greek, Devanagari and Vietnamese were never detected, although Supertonic supports them.
+
+#### What changed, in [app/services/tts_service.py](../app/services/tts_service.py)
+
+- **New `resolve_language(language, text)`.** Empty, `"auto"`, `"auto-detect"` and similar values detect from the text. Anything else is normalized as before, so an explicit choice is never overridden. Both `process_tts` and `synthesize_audio` use it, so the API, dubbing and translated audio behave the same.
+- The `"auto"` → `"na"` alias was removed. `"unknown"` and `"fallback"` still map to `"na"`.
+- **`detect_language()` counts letters per writing system and picks the dominant one.**
+
+  | Dominant script | Result |
+  |-----------------|--------|
+  | Hangul | `ko` |
+  | Kana, or kana mixed with kanji | `ja` |
+  | Chinese characters only | `na`, since Chinese is not supported by Supertonic |
+  | Arabic | `ar` |
+  | Devanagari | `hi` |
+  | Greek | `el` |
+  | Cyrillic | `uk` when Ukrainian-only letters (і ї є ґ) appear, otherwise `ru` |
+  | Latin | `vi` when Vietnamese-only letters appear, otherwise `en` |
+
+- The history entry now records the resolved language, for example `ko`, instead of `en`.
+
+#### Frontend
+
+- [LiveEditorPage.tsx](../frontend/src/pages/LiveEditorPage.tsx): the Output Language list gained an **Auto-detect** option, which sends an empty language. The default selection is unchanged.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 92 passed, 31 new in [tests/test_tts_language.py](../tests/test_tts_language.py) |
+| Detection | 14 cases: every supported script, Ukrainian vs Russian, Vietnamese, mixed text where the dominant script wins, and text with no letters |
+| Resolution | Empty, missing and "auto" variants detect. Explicit codes and names such as "Spanish" win over detection. Unknown codes fall back to `na`. |
+| API | Korean text with no language, an empty language or "Auto" is synthesized and stored as `ko`. An explicit `en` stays `en`. |
+| Direct calls, as used by dubbing | `synthesize_audio` with `None` or `"auto"` detects Japanese and Russian |
+| mypy (strict), ruff, prettier, `tsc` | Pass |
+
+#### Known limitations
+
+- **Latin-script languages other than Vietnamese are not told apart.** Spanish, German, French and the others fall back to English when detecting. Choose the language explicitly for them. A statistical detector such as `lingua-py` could close this gap at the cost of a new dependency.
+- **Bulgarian text is detected as Russian**, since both use Cyrillic without distinctive letters.
