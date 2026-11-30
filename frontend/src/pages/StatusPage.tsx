@@ -7,6 +7,7 @@ const DEPENDENCY_LABELS: Record<string, string> = {
   storage: "Media storage",
   ffmpeg: "FFmpeg",
   whisper: "Whisper (speech-to-text)",
+  parakeet: "Parakeet TDT (speech-to-text)",
   supertonic: "Supertonic (text-to-speech)",
   translation: "Translation (NLLB)",
 };

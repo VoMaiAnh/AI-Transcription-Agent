@@ -21,6 +21,7 @@ FIX_HINTS = {
     "storage": "Start Garage (docker compose up -d) and check the S3_* settings in .env.",
     "ffmpeg": "Install FFmpeg and make sure the ffmpeg command is on PATH, then restart the API.",
     "whisper": "Install the speech-to-text backend: pip install -r requirements.txt",
+    "parakeet": "Install the Parakeet backend: pip install onnx-asr[cpu,hub]",
     "supertonic": "Install the text-to-speech backend: pip install supertonic",
     "translation": "Install the translation backend: pip install ctranslate2 transformers sentencepiece",
 }
@@ -43,6 +44,7 @@ def dependency_checks() -> dict[str, bool]:
         "storage": get_storage().check(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "whisper": module_available("whisper"),
+        "parakeet": module_available("onnx_asr"),
         "supertonic": module_available("supertonic"),
         "translation": module_available("ctranslate2")
         and module_available("transformers"),

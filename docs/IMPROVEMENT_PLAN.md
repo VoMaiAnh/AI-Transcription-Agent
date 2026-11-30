@@ -21,7 +21,7 @@ These are correctness bugs or places where the app claims something it does not 
 
 | # | Finding | Where | Impact |
 |---|---------|-------|--------|
-| C1 | "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
+| C1 | **Fixed 2026-11-30 with option B, the real Parakeet (see section 8).** "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
 | C2 | **Fixed 2026-11-26 (see section 8).** Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
 | C3 | **Fixed 2026-11-26, completed 2026-11-30 with regression tests and legacy-data repair (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
 | C4 | **Fixed 2026-11-30 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
@@ -200,6 +200,8 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 
 #### C1. "Parakeet TDT" is really Whisper
 
+**Status: done with option B, 2026-11-30.** The sketch below was checked against `onnx-asr` 0.12.0's source before use. The real calls are `load_model(..., quantization="int8")`, `.with_vad(load_vad("silero"))` and `.with_timestamps()`. Results are per voice segment, with a time for each token relative to the segment. Subtitle lines are built from those token times instead of using the up-to-20-second voice segments directly. See section 8.
+
 - **Option A, do now: make the label honest.** Keep the id `parakeet-tdt-0.6b` so saved records still match. Change its name and description in `STT_MODELS` to something like "Whisper Small (word timestamps)". Update the same claims in [main.py](../app/main.py), the README, the sidebar footer in [Layout.tsx](../frontend/src/components/layout/Layout.tsx) and the Live Editor model dropdown. Remove `optimum` and `onnx` from [requirements.txt](../requirements.txt).
 - **Option B, later: use the real Parakeet.** One candidate is the `onnx-asr` package, which runs on CPU without NeMo. This API sketch is untested, so check it against the package's current docs:
   ```python
@@ -242,7 +244,7 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 
 ### 3.2 Speech-to-text
 
-- **Resolve C1.** Pick one:
+- **Done 2026-11-30 with option 1, via `onnx-asr` (see section 8).** **Resolve C1.** Pick one:
   1. Implement real Parakeet TDT 0.6B v3 through an ONNX runtime package such as `onnx-asr` or through NeMo. Check licensing and Windows support first.
   2. Or rename the option to "Whisper Small (word timestamps)" and remove the Parakeet claims and unused deps.
 - **Consider faster-whisper** (CTranslate2, already a dependency for NLLB). It is usually much faster than `openai-whisper` on CPU, has built-in VAD and gives word timestamps.
@@ -353,7 +355,7 @@ Today the transcript cannot be edited, even though the screen is called Live Edi
 - **Frontend lint.** The `lint` script calls ESLint, but ESLint and its plugins are not in `package.json`. Add them as devDependencies. Turn `react-hooks/exhaustive-deps` back on, since it is off and hides stale-closure bugs.
 - **Dependencies**
   - Move `pytest`, `httpx` and `pre-commit` into a dev requirements file or a `pyproject.toml` extra.
-  - Remove `optimum`, `onnx` and `aiofiles` unless C1 option 1 needs them.
+  - Remove `optimum`, `onnx` and `aiofiles` unless C1 option 1 needs them. `optimum` and `onnx` were removed with C1 on 2026-11-30. `aiofiles` remains.
   - Pin versions or adopt `uv` with a lockfile.
 - **Docker.** Add a Dockerfile with FFmpeg included, a volume for the Hugging Face model cache, and a `docker-compose.yml` with a CUDA variant.
 - **README**
@@ -801,3 +803,44 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 - **Speech may continue past its subtitle into the following silence.** That is usually more natural than speeding up, but speech and subtitles can be slightly out of step in those gaps.
 - **Lines are still synthesized one at a time, and every render synthesizes all of them again.** Parallel synthesis and a per-line cache, from section 3.4, are still open.
 - **The Studio shows only a summary.** Showing fit status next to each line, so text can be fixed before rendering, belongs with the segment editor in section 4.4.
+
+### 2026-11-30: C1 fixed with the real NVIDIA Parakeet (option B)
+
+**Summary.** The "Parakeet TDT 0.6B v3" option now runs NVIDIA Parakeet TDT 0.6B v3. Until now it silently ran Whisper small. The model runs with ONNX Runtime through `onnx-asr`, so it needs neither NeMo nor a GPU. Nothing is committed yet.
+
+#### How it works, in [app/services/parakeet_service.py](../app/services/parakeet_service.py)
+
+1. **Decode.** Any audio or video file is decoded to 16 kHz mono with FFmpeg, through Whisper's `load_audio`. Uploaded WAV files are therefore never converted in place, and formats `onnx-asr` cannot read directly, such as float WAV, MP3 and MP4, work.
+2. **Recognise.** `onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8")` runs with Silero voice activity detection and token timestamps. The model is loaded once per process, under a lock. The first use downloads it from Hugging Face: about 670 MB in int8, or 2.5 GB at full precision with `PARAKEET_QUANTIZATION=` (empty).
+3. **Build subtitle lines.** Tokens are joined into words, using the leading space as the word boundary, with absolute times. Words are grouped into lines that end at a sentence end once at least 1 s long, and never exceed 6 s or 84 characters. A voice segment without token times stays one line.
+4. **Language.** Parakeet detects the spoken language itself but does not report it, and translation needs the source language. When none is given, Whisper tiny detects it from the first 30 s, which takes about 4 s. A given language is checked against Parakeet's 25 languages (bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, it, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, uk).
+
+#### Other changes
+
+| Where | Change |
+|-------|--------|
+| [transcription_service.py](../app/services/transcription_service.py) | The duplicate Parakeet loader and cache were removed, and the model description was corrected. An unsupported Parakeet language or model now returns **400 before the upload is processed**. A missing backend returns **501** with the install command. |
+| [config.py](../app/config.py) | New `PARAKEET_QUANTIZATION` setting, default `int8` |
+| [health.py](../app/health.py) and the Status page | New `parakeet` check, which tests that `onnx_asr` is importable, with a fix hint |
+| [requirements.txt](../requirements.txt) | Removed `optimum[onnxruntime]` and `onnx`, which nothing used. Added `onnx-asr[cpu,hub]>=0.12.0` and `onnxruntime>=1.18.1`. |
+| [main.py](../app/main.py) API description and [README.md](../README.md) | Describe the real model, its languages and its download size, and credit Parakeet and onnx-asr |
+
+`onnx-asr` 0.12.0 was released on 2026-07-15 and is pinned as the minimum. It works with the installed `onnxruntime` 1.24.4.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 174 passed: 30 new in [tests/test_parakeet.py](../tests/test_parakeet.py), plus 1 new health test for the new check |
+| What the tests cover, using fake model output in onnx-asr's real result shape | Token-to-word joining with absolute times; sentence, duration and width breaks; short sentences kept together; lone boundary tokens; segments without token times; running ids; the 25 languages and rejected ones (ja, zh, ko, ar, hi, vi); model aliases; Whisper never being called for the Parakeet option; language detection skipped when a language is given; missing backend → `ParakeetUnavailableError`; and through the API, 200 with Parakeet output, 400 for `language=ja` without running the model, and 501 for a missing backend |
+| **Real model**, on the first 60 s of the Spanish talk "RAG avanzado con HyDE, CRAG y GraphRAG" from the archive | The download completed. The language was detected as `es`. It gave 22 lines, the longest 5.52 s and the widest 83 characters, with accurate text such as "Bienvenidos a un nuevo Deep Dive." |
+| Speed on this 8-core CPU, for the same 60 s clip | Parakeet int8 with voice detection: 29.9 s. Whisper tiny language detection: 4.1 s. For comparison, Whisper small, which the old fake ran, took 46.8 s, and Whisper base took 18.1 s. |
+| mypy (strict), ruff, prettier, `tsc` | Pass |
+
+#### Known limitations
+
+- **Slower than expected on this CPU.** Parakeet int8 ran at about 2x real time here. That is faster than the Whisper small it replaces, but slower than Whisper base. Full precision might be faster on CPUs without fast int8 instructions. That was not tested, because it needs the 2.5 GB download.
+- **Some lines are very short.** When a width or duration break falls just before a sentence end, the sentence's last word can become a short line of its own, for example "brutal." at 0.5 s. A smarter break rule, preferring commas and avoiding one-word lines, would help.
+- **Old archive entries are mislabelled.** Transcriptions created before this change with the "Parakeet" option were really made by Whisper small. Their records still say `parakeet-tdt-0.6b`.
+- **Only Parakeet's 25 European languages are supported.** Other languages must use Whisper. The Live Editor's language list still offers Chinese, Japanese and Korean for every model, and the API now rejects them for Parakeet with a clear message.
+- **Language detection loads Whisper tiny** (72 MB, downloaded on first use). Choosing the language in the Live Editor skips it.

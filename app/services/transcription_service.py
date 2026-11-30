@@ -21,6 +21,7 @@ from app.models.transcription import (
     STTModelInfo,
 )
 from app.records import save_transcription
+from app.services import parakeet_service
 from app.storage import get_storage, guess_media_type, keys
 from app.storage.workspace import workspace
 from app.utils.file_utils import safe_remove_file, sanitize_filename
@@ -64,11 +65,14 @@ STT_MODELS: dict[str, STTModelConfig] = {
         "name": "Whisper Large",
         "description": "Best accuracy, slowest",
     },
-    # Parakeet TDT models (CPU-optimized)
+    # NVIDIA Parakeet TDT, run with ONNX Runtime through onnx-asr
     "parakeet-tdt-0.6b": {
         "type": "parakeet",
         "name": "Parakeet TDT 0.6B v3",
-        "description": "NVIDIA Parakeet, 24+ languages, precise timestamps, CPU-friendly",
+        "description": (
+            "NVIDIA Parakeet on ONNX Runtime: 25 European languages, "
+            "word-level timing for subtitles, fast on CPU"
+        ),
     },
 }
 
@@ -77,7 +81,6 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # Model caches
 MODEL_CACHE: dict[str, Any] = {}
-PARAKEET_MODEL_CACHE: dict[str, Any] = {}
 
 ALLOWED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
@@ -107,51 +110,6 @@ def load_whisper_model(model_size: Optional[str] = None) -> Any:
     MODEL_CACHE[cache_key] = model
 
     return model
-
-
-def load_parakeet_model(model_name: Optional[str] = None) -> Any:
-    """
-    Load Parakeet TDT model with caching.
-    CPU-optimized using ONNX Runtime.
-
-    Args:
-        model_name: Name of the Parakeet model to load
-
-    Returns:
-        Loaded Parakeet model/pipeline
-
-    Raises:
-        HTTPException: If model loading fails
-    """
-    from fastapi import HTTPException
-
-    model_name = model_name or "nvidia/parakeet-tdt-0.6b-v3"
-
-    # Normalize model name
-    if model_name in ["parakeet-tdt-0.6b", "parakeet-tdt-0.6b-v3"]:
-        model_name = "nvidia/parakeet-tdt-0.6b-v3"
-
-    cache_key = model_name
-
-    if cache_key in PARAKEET_MODEL_CACHE:
-        return PARAKEET_MODEL_CACHE[cache_key]
-
-    try:
-        from app.services.parakeet_service import load_parakeet_model as load_model
-
-        model = load_model(model_name)
-        PARAKEET_MODEL_CACHE[cache_key] = model
-        return model
-
-    except ImportError:
-        raise HTTPException(
-            status_code=500,
-            detail="Parakeet model not installed. Install with: pip install optimum[onnxruntime] transformers torch soundfile scipy",
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to load Parakeet model: {str(e)}"
-        )
 
 
 def convert_to_wav(file_path: str) -> str:
@@ -227,25 +185,18 @@ def transcribe_with_parakeet(
     file_path: str, language: Optional[str] = None, model_name: Optional[str] = None
 ) -> TranscriptionResult:
     """
-    Transcribe audio file using Parakeet TDT model.
-    CPU-optimized with chunked inference for long audio.
+    Transcribe a file with NVIDIA Parakeet TDT 0.6B v3 (ONNX Runtime).
 
     Args:
-        file_path: Path to audio file
-        language: Language code for transcription
+        file_path: Path to the audio or video file
+        language: Optional language code (checked, not required)
         model_name: Parakeet model name
 
     Returns:
-        TranscriptionResult with text, language, and segments
+        TranscriptionResult with text, language, and subtitle-sized segments
     """
-    from app.services.parakeet_service import transcribe_with_parakeet as transcribe
-
-    return transcribe(
-        audio_path=file_path,
-        language=language,
-        model_name=model_name,
-        chunk_length=30.0,  # 30 second chunks
-        return_timestamps=True,
+    return parakeet_service.transcribe_with_parakeet(
+        audio_path=file_path, language=language, model_name=model_name
     )
 
 
@@ -428,6 +379,14 @@ async def process_transcription(
         elif not model.startswith("whisper-"):
             raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
 
+    # Reject unsupported Parakeet models or languages before any processing.
+    if model_type == "parakeet":
+        try:
+            parakeet_service.resolve_model_name(model)
+            parakeet_service.validate_language(language)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     transcription_id = str(uuid.uuid4())
 
     try:
@@ -452,6 +411,8 @@ async def process_transcription(
 
     except HTTPException:
         raise
+    except parakeet_service.ParakeetUnavailableError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
 

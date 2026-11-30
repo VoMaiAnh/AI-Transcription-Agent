@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     STT_MODEL: str = "base"
     WHISPER_MODEL: str = "base"
     PARAKEET_MODEL: str = "nvidia/parakeet-tdt-0.6b-v3"
+    # "int8" downloads about 670 MB and runs faster on CPU; "" uses the full
+    # precision model (about 2.5 GB).
+    PARAKEET_QUANTIZATION: Optional[str] = "int8"
 
     # TTS Model settings
     TTS_MODEL: str = "Supertone/supertonic-3"

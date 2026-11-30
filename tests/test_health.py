@@ -12,7 +12,15 @@ from app.config import settings
 from app.main import create_app
 from app.services import transcription_service, tts_service
 
-ALL_CHECKS = {"database", "storage", "ffmpeg", "whisper", "supertonic", "translation"}
+ALL_CHECKS = {
+    "database",
+    "storage",
+    "ffmpeg",
+    "whisper",
+    "parakeet",
+    "supertonic",
+    "translation",
+}
 
 
 @pytest.fixture()
@@ -70,6 +78,7 @@ def test_missing_ffmpeg_makes_the_report_degraded_with_a_fix(client, monkeypatch
     ("missing_module", "failed_check"),
     [
         ("whisper", "whisper"),
+        ("onnx_asr", "parakeet"),
         ("supertonic", "supertonic"),
         ("ctranslate2", "translation"),
         ("transformers", "translation"),

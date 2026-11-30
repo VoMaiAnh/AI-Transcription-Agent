@@ -71,10 +71,10 @@ def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
 ### Speech-to-Text (STT)
 - **Whisper models**: whisper-tiny, whisper-base, whisper-small, whisper-medium, whisper-large
 - **Parakeet TDT models**: parakeet-tdt-0.6b
-  - NVIDIA Parakeet TDT 0.6B v3
-  - 24+ languages (English, European, Russian, Ukrainian)
-  - Precise timestamps ideal for subtitle generation
-  - CPU-optimized with ONNX Runtime
+  - NVIDIA Parakeet TDT 0.6B v3, run with ONNX Runtime (onnx-asr)
+  - 25 European languages, detected automatically
+  - Word-level timestamps, split into subtitle-sized lines
+  - int8 model by default (about 670 MB, downloaded on first use)
 
 ### Text-to-Speech (TTS)
 - **Supertonic 3**: Supertone/supertonic-3

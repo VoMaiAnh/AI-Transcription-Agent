@@ -12,7 +12,7 @@ An AI-powered audio/video transcription and text-to-speech application using Whi
 
 ### Speech-to-Text (STT)
 - **High-accuracy speech-to-text transcription** using OpenAI Whisper
-- **Parakeet TDT** for precise timestamped subtitle workflows
+- **NVIDIA Parakeet TDT 0.6B v3** on ONNX Runtime for word-timed subtitles in 25 European languages (the int8 model, about 670 MB, downloads on first use)
 - **Multiple model options** from fast (tiny) to high-accuracy (large)
 - **Video file support** with automatic audio extraction
 - **Subtitle generation** in SRT and VTT formats
@@ -230,6 +230,8 @@ STT_MODEL=base
 DEVICE=cpu
 WHISPER_MODEL=base
 PARAKEET_MODEL=nvidia/parakeet-tdt-0.6b-v3
+# int8 (about 670 MB, faster on CPU) or empty for full precision (about 2.5 GB)
+PARAKEET_QUANTIZATION=int8
 
 # TTS Model Configuration
 TTS_MODEL=Supertone/supertonic-3
@@ -463,6 +465,7 @@ Look for the folder starting with `Gyan.FFmpeg` and navigate to the `bin` subfol
 ## Key Dependencies
 
 - **openai-whisper** - OpenAI's Whisper model for speech recognition
+- **onnx-asr** - Runs NVIDIA Parakeet TDT 0.6B v3 with ONNX Runtime, no NeMo or GPU needed
 - **supertonic** - ONNX Runtime on-device multilingual text-to-speech
 - **pydub** - Audio manipulation and processing
 - **pydantic-settings** - Configuration management
@@ -488,6 +491,7 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 - [OpenAI Whisper](https://github.com/openai/whisper) for the powerful transcription model
 - [Supertonic 3](https://github.com/supertone-inc/supertonic) for on-device multilingual TTS
+- [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [onnx-asr](https://github.com/istupakov/onnx-asr) for ONNX speech recognition
 - [pydub](https://github.com/jiaaro/pydub) for audio processing capabilities
 - [FFmpeg](https://ffmpeg.org/) for multimedia framework
 
