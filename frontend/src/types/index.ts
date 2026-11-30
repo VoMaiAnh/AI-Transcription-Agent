@@ -156,6 +156,9 @@ export interface TTSCacheEntry {
   duration: number;
   sample_rate: number;
   created_at: string;
+  output_format?: "wav" | "mp3";
+  /** True when the audio can be played from getTTSAudioUrl(id). */
+  has_audio?: boolean;
 }
 
 // Health

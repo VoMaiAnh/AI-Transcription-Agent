@@ -4,14 +4,16 @@ Handles text-to-speech synthesis using Supertonic 3
 """
 
 from typing import Any, Optional
-from fastapi import APIRouter, Form, HTTPException
+from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import Response
 
 from app.models.tts import (
+    TTSCacheEntry,
     TTSModelsResponse,
     TTSVoicesResponse,
 )
 from app.records import delete_tts_record, tts_cache
+from app.storage import ObjectNotFoundError, get_storage, guess_media_type
 from app.services.tts_service import (
     DEFAULT_TTS_VOICE,
     DEFAULT_TTS_MODEL,
@@ -128,16 +130,62 @@ async def synthesize_tts(
     )
 
 
+def _public_entry(entry: TTSCacheEntry) -> dict[str, Any]:
+    """
+    TTS metadata for the browser.
+
+    The storage key is internal, so it is replaced by ``has_audio``; the audio
+    itself is served by ``GET /result/{id}/audio``.
+    """
+    return {
+        **entry.model_dump(exclude={"file_key"}),
+        "has_audio": bool(entry.file_key),
+    }
+
+
 # Database and storage calls block, so these routes are plain `def` functions
 # that FastAPI runs in its thread pool (bug C2).
 @router.get("/result/{tts_id}")
-def get_tts_result(tts_id: str) -> Any:
+def get_tts_result(tts_id: str) -> dict[str, Any]:
     """Get TTS result metadata by ID"""
     entry = tts_cache.get(tts_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="TTS result not found")
 
-    return entry
+    return _public_entry(entry)
+
+
+@router.get("/result/{tts_id}/audio")
+def get_tts_audio(tts_id: str, request: Request) -> Response:
+    """
+    Stream the saved audio of a TTS result (bug C4).
+
+    Supports byte ranges so the browser audio player can seek. Returns 404
+    when the result or its audio does not exist and 410 when the record points
+    at audio that is no longer in storage.
+    """
+    entry = tts_cache.get(tts_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="TTS result not found")
+    if not entry.file_key:
+        raise HTTPException(
+            status_code=404, detail="Audio is not available for this TTS result"
+        )
+
+    filename = f"{tts_id}.{entry.output_format}"
+    try:
+        return get_storage().response(
+            entry.file_key,
+            filename=filename,
+            media_type=guess_media_type(filename),
+            range_header=request.headers.get("range"),
+            headers={"Cache-Control": "no-store"},
+        )
+    except (ObjectNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=410,
+            detail="The audio file for this TTS result is no longer available",
+        ) from exc
 
 
 @router.delete("/result/{tts_id}")
@@ -153,5 +201,5 @@ def delete_tts_result(tts_id: str) -> dict[str, str]:
 @router.get("/list")
 def list_tts_results() -> dict[str, Any]:
     """List all TTS results, newest first"""
-    results = [entry.model_dump() for entry in tts_cache.all()]
+    results = [_public_entry(entry) for entry in tts_cache.all()]
     return {"results": results, "total": len(results)}

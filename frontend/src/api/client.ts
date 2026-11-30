@@ -474,6 +474,13 @@ export async function getTTSResult(ttsId: string): Promise<TTSCacheEntry> {
 }
 
 /**
+ * URL of a saved TTS result's audio, for <audio src>. Supports seeking.
+ */
+export function getTTSAudioUrl(ttsId: string): string {
+  return `${API_BASE}/tts/result/${encodeURIComponent(ttsId)}/audio`;
+}
+
+/**
  * Delete TTS result by ID
  */
 export async function deleteTTSResult(

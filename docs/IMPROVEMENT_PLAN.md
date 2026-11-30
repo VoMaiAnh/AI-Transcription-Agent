@@ -24,7 +24,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C1 | "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
 | C2 | **Fixed 2026-11-26 (see section 8).** Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
 | C3 | **Fixed 2026-11-26, completed 2026-11-30 with regression tests and legacy-data repair (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
-| C4 | **Partly fixed 2026-11-26 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
+| C4 | **Fixed 2026-11-30 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
 | C5 | TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py:532](../app/services/tts_service.py#L532) | Korean or Japanese text with no language set is spoken with English rules. |
 | C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
 | C7 | Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py:89](../app/main.py#L89) | The built app fails on refresh or on shared links. |
@@ -93,7 +93,7 @@ Existing translated audio keeps working, because the index stores each file's fu
 
 #### C4. TTS files leak and can't be replayed
 
-**Status: partly done.** Steps 1 and 3 are in place: entries store `file_key` and `output_format`, and DELETE removes the stored audio. Still to do: the playback route (step 2, which should stream from storage with the helper the transcription router uses) and hiding `file_key` in the list (step 4).
+**Status: done.** Steps 1 and 3 shipped on 2026-11-26. Steps 2 and 4 shipped on 2026-11-30, together with the Archive Play button from C6 step 5. The audio route streams from storage with byte ranges instead of using `FileResponse` on a path. List and detail responses return `has_audio` instead of the storage key. See section 8.
 
 1. Add `file_path: Optional[str] = None` and `output_format: str = "wav"` to `TTSCacheEntry` in [models/tts.py](../app/models/tts.py). Fill them in `process_tts` and in recovery.
 2. Add a playback route to [routers/tts.py](../app/routers/tts.py):
@@ -209,7 +209,7 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 2. Export `TTSPage` from [pages/index.ts](../frontend/src/pages/index.ts).
 3. Add `{ to: "/tts", label: "Text to Speech", icon: "TS" }` to `navItems` in [Layout.tsx](../frontend/src/components/layout/Layout.tsx).
 4. The page hasn't been shown since the redesign. Its styles may not match the new layout, and it may not use the current API options. Run `npm run build` and check it in the browser.
-5. Once the C4 audio route exists, add a `getTTSAudioUrl` helper to the API client and a Play button on TTS rows in Archive.
+5. ~~Once the C4 audio route exists, add a `getTTSAudioUrl` helper to the API client and a Play button on TTS rows in Archive.~~ Done 2026-11-30 as part of C4.
 
 ---
 
@@ -563,3 +563,45 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 #### Not needed
 
 - **No database cleanup.** The migration has not been run yet: there is no `.env` and no database. The phantom therefore never reached the new database, and the migration keeps it out.
+
+### 2026-11-30: C4 completed, TTS audio playback
+
+**Summary.** Saved TTS results can now be played back, including from Archive, and the API no longer exposes internal storage keys. The other half of C4, storing the key and deleting the file with the entry, shipped on 2026-11-26. Nothing is committed yet.
+
+#### Backend, in [app/routers/tts.py](../app/routers/tts.py)
+
+- **New route `GET /api/v1/tts/result/{id}/audio`.** It streams the saved WAV or MP3 from storage with the correct content type. It passes `Range` headers through, so the browser player can seek.
+
+  | Situation | Status |
+  |-----------|--------|
+  | Audio found | 200, or 206 for a byte range |
+  | Unknown result id, or a result saved without audio (some legacy entries) | 404 |
+  | The record points at audio that is no longer in storage | 410 |
+
+- **Storage keys are hidden.** `GET /result/{id}` and `GET /list` drop `file_key` and add `has_audio: true|false`, so the browser knows whether to offer playback. `output_format` is still returned.
+- The detail route now returns a plain dict instead of the Pydantic model. The JSON shape is the same apart from the two fields above.
+
+#### Frontend
+
+- [types/index.ts](../frontend/src/types/index.ts): `TTSCacheEntry` gained optional `has_audio` and `output_format`.
+- [api/client.ts](../frontend/src/api/client.ts): new `getTTSAudioUrl(id)`.
+- [ArchivePage.tsx](../frontend/src/pages/ArchivePage.tsx): TTS rows with audio get a **Play** button. It opens an audio player under the row's name and changes to **Hide player**. One player is open at a time, playback errors show in the page's error banner, and deleting a playing entry closes its player.
+- [index.css](../frontend/src/index.css): one `.archive-audio` rule for the player.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 61 passed, 6 new in [tests/test_tts_api.py](../tests/test_tts_api.py) |
+| Full round trip | Audio returned by `POST /synthesize` is byte-identical to what `GET /result/{id}/audio` returns later |
+| Range requests | 206 with the requested bytes |
+| MP3 entries | Served as `audio/mpeg` |
+| Errors | 404 for an unknown id or missing audio, 410 for an object gone from storage, 404 after delete with the object removed |
+| Storage keys hidden | `file_key` absent from the list and detail responses, and `has_audio` correct |
+| mypy (strict), ruff, prettier | Pass |
+| Frontend | `tsc --noEmit` and `vite build` pass. Not tried in a browser. |
+
+#### Known limitations
+
+- The 15 legacy "recovered" TTS entries play once migrated, because their files are copied. Legacy entries whose file was never found have no audio and show no Play button.
+- The Dashboard still lists TTS results without playback.

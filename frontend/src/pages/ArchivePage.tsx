@@ -14,6 +14,7 @@ type ArchiveItem = {
   createdAt: string;
   detail: string;
   hasSubtitles: boolean;
+  hasAudio: boolean;
 };
 
 const getArchivePageSize = () => {
@@ -41,6 +42,7 @@ export function ArchivePage() {
   const [pageSize, setPageSize] = useState(getArchivePageSize);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
 
   const loadArchive = async () => {
     setLoading(true);
@@ -81,6 +83,7 @@ export function ArchivePage() {
       createdAt: item.created_at,
       detail: `${item.is_video ? "Video" : "Audio"} · ${item.result.language || "Auto"} · ${item.time_taken}s`,
       hasSubtitles: item.result.segments.length > 0,
+      hasAudio: false,
     }));
 
     const ttsItems = ttsResults.map((item) => ({
@@ -91,6 +94,7 @@ export function ArchivePage() {
       createdAt: item.created_at,
       detail: `${item.voice} · ${item.duration.toFixed(2)}s · ${item.language || "Auto"}`,
       hasSubtitles: false,
+      hasAudio: Boolean(item.has_audio),
     }));
 
     return [...transcriptionItems, ...ttsItems]
@@ -125,6 +129,7 @@ export function ArchivePage() {
       if (item.type === "transcription") {
         await api.deleteTranscription(item.id);
       } else {
+        if (playingTtsId === item.id) setPlayingTtsId(null);
         await api.deleteTTSResult(item.id);
       }
       await loadArchive();
@@ -231,6 +236,20 @@ export function ArchivePage() {
                   <div>
                     <strong>{item.name}</strong>
                     <small>{item.detail}</small>
+                    {item.type === "tts" && playingTtsId === item.id && (
+                      <audio
+                        className="archive-audio"
+                        src={api.getTTSAudioUrl(item.id)}
+                        controls
+                        autoPlay
+                        preload="metadata"
+                        onError={() =>
+                          setError(
+                            `Could not play the audio for "${item.name}".`,
+                          )
+                        }
+                      />
+                    )}
                   </div>
                 </div>
                 <span className="capitalize">{item.type}</span>
@@ -252,6 +271,19 @@ export function ArchivePage() {
                         Studio
                       </Link>
                     </>
+                  )}
+                  {item.hasAudio && (
+                    <button
+                      type="button"
+                      aria-pressed={playingTtsId === item.id}
+                      onClick={() =>
+                        setPlayingTtsId((current) =>
+                          current === item.id ? null : item.id,
+                        )
+                      }
+                    >
+                      {playingTtsId === item.id ? "Hide player" : "Play"}
+                    </button>
                   )}
                   {item.hasSubtitles && (
                     <>

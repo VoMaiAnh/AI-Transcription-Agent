@@ -1776,6 +1776,14 @@ input[type="range"] {
   overflow-wrap: anywhere;
 }
 
+.archive-audio {
+  display: block;
+  width: 100%;
+  max-width: 360px;
+  height: 36px;
+  margin-top: 8px;
+}
+
 .capitalize {
   text-transform: capitalize;
 }
