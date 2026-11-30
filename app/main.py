@@ -21,8 +21,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.db import check_db, init_db
+from app.db import init_db
+from app.health import build_health_report
 from app.routers import transcription, tts
+from app.services.transcription_service import DEVICE
 from app.services.tts_service import get_available_models as get_available_tts_models
 from app.storage import get_storage
 
@@ -114,33 +116,12 @@ def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
 
     @app.get("/health")
     def health_check() -> dict[str, Any]:
-        """Health check endpoint, including database and storage reachability"""
-        storage = get_storage()
-        checks = {"database": check_db(), "storage": storage.check()}
-        return {
-            "status": "healthy" if all(checks.values()) else "degraded",
-            "checks": checks,
-            "storage_backend": storage.name,
-            "device": settings.DEVICE,
-            "app": {"name": settings.APP_NAME, "version": settings.APP_VERSION},
-            "stt": {
-                "default_whisper": settings.WHISPER_MODEL,
-                "default_parakeet": getattr(
-                    settings, "PARAKEET_MODEL", "nvidia/parakeet-tdt-0.6b-v3"
-                ),
-                "available_models": [
-                    "whisper-tiny",
-                    "whisper-base",
-                    "whisper-small",
-                    "whisper-medium",
-                    "whisper-large",
-                    "parakeet-tdt-0.6b",
-                ],
-            },
-            "tts": {
-                "available_models": [model.id for model in get_available_tts_models()]
-            },
-        }
+        """
+        Health check: detected device, available models, and one check per
+        dependency (database, storage, FFmpeg, Whisper, Supertonic, translation).
+        Always answers 200; "status" is "degraded" when any check fails.
+        """
+        return build_health_report()
 
     # Must stay the last route: it matches every GET path not handled above.
     @app.api_route(
@@ -203,13 +184,11 @@ def main() -> None:
 
     print(f"Starting {settings.APP_NAME}...")
     print(f"Version: {settings.APP_VERSION}")
-    print(f"Device: {settings.DEVICE}")
+    print(f"Device: {DEVICE}")
     print("")
     print("STT Models:")
     print(f"  Whisper (default): {settings.WHISPER_MODEL}")
-    print(
-        f"  Parakeet TDT: {getattr(settings, 'PARAKEET_MODEL', 'nvidia/parakeet-tdt-0.6b-v3')}"
-    )
+    print(f"  Parakeet TDT: {settings.PARAKEET_MODEL}")
     print("")
     print("TTS Models:")
     for model in get_available_tts_models():

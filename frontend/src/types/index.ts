@@ -162,8 +162,19 @@ export interface TTSCacheEntry {
 }
 
 // Health
+export interface HealthCheck {
+  check: string;
+  fix: string;
+}
+
 export interface HealthResponse {
-  status: string;
+  status: "healthy" | "degraded" | string;
+  /** One entry per dependency: database, storage, ffmpeg, whisper, supertonic, translation. */
+  checks?: Record<string, boolean>;
+  /** Failed checks with a short fix for each. */
+  problems?: HealthCheck[];
+  storage_backend?: string;
+  /** Device Whisper actually runs on ("cuda" or "cpu"). */
   device: string;
   app: {
     name: string;

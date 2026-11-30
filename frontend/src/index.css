@@ -522,6 +522,21 @@ option {
   border-color: rgba(205, 242, 0, 0.25);
 }
 
+.badge.danger {
+  color: var(--danger);
+  background: rgba(147, 0, 10, 0.18);
+  border-color: rgba(255, 180, 171, 0.28);
+}
+
+.dependency-fixes {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding-left: 18px;
+  color: var(--muted-soft);
+  font-size: 0.85rem;
+}
+
 .alert-card {
   padding: 14px 16px;
   margin-bottom: 16px;

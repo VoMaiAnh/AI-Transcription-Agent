@@ -28,7 +28,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C5 | **Fixed 2026-11-30 (see section 8).** TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py](../app/services/tts_service.py) | Korean or Japanese text with no language set is spoken with English rules. |
 | C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
 | C7 | **Fixed 2026-11-30 (see section 8).** Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py](../app/main.py) | The built app fails on refresh or on shared links. |
-| C8 | `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [main.py:110](../app/main.py#L110) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
+| C8 | **Fixed 2026-11-30 (see section 8).** `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [health.py](../app/health.py) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
 | C9 | **Fixed 2026-11-26 (see section 8).** Tests write to the real `uploads/transcriptions_index.json`. Index paths are computed at import time, so the `UPLOAD_DIR` monkeypatch comes too late. | [tests/conftest.py](../tests/conftest.py) | Running pytest can corrupt real archive data. |
 | C10 | The dub fitter cuts off speech. Audio more than 2x longer than its slot is sliced with `audio[:target_ms]`, and words are lost without a warning. | [media_service.py:201](../app/services/media_service.py#L201) | Dubs drop endings of sentences, often in translated tracks, which run longer. |
 
@@ -147,6 +147,8 @@ async def spa(full_path: str):
 The `is_relative_to` check blocks path traversal. This route also serves `vite.svg` and the `Logo` folder, so the separate Logo mount becomes optional.
 
 #### C8. Health check reports the wrong device and checks nothing
+
+**Status: done.** Implemented in a new [app/health.py](../app/health.py), together with the database and storage checks from the storage move. Each failed check also comes with a fix hint, and the AI Status page shows a Dependencies card. See section 8.
 
 ```python
 from app.services.transcription_service import DEVICE, get_available_models as stt_models
@@ -701,3 +703,48 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
   Clients only see this when calling the API wrongly.
 - **No browser test yet.** The checks above use the test client. A Playwright smoke test that reloads a deep link would cover the real browser path (see section 5).
+
+### 2026-11-30: C8 fixed, honest health check
+
+**Summary.** `/health` now reports the device Whisper really uses, the models the services really offer, and whether each dependency is present. The AI Status page shows the results, with a fix for anything missing. Nothing is committed yet.
+
+#### What changed
+
+- **New [app/health.py](../app/health.py)** builds the report. `/health` in [main.py](../app/main.py) just returns it.
+
+  | Field | Before | Now |
+  |-------|--------|-----|
+  | `device` | `settings.DEVICE`, always `"cpu"` | The device detected with torch at startup, `"cuda"` or `"cpu"` |
+  | `stt.available_models` | Hard-coded list | Read from the transcription service |
+  | `checks` | `database`, `storage` | Also `ffmpeg`, `whisper`, `supertonic` and `translation` (needs both `ctranslate2` and `transformers`) |
+  | `problems` | Not present | One `{check, fix}` entry per failed check, with a one-line fix |
+  | `status` | `degraded` only for database or storage | `degraded` when any check fails |
+
+- **Backends are checked without being imported.** `find_spec` is used, so `/health` stays fast and never loads a model.
+- The startup banner printed by `python -m app.main` also shows the detected device. A comment on `settings.DEVICE` notes that the setting does not choose the device.
+- `/health` still always answers 200, so the Dashboard and Status page keep showing the details when something is missing.
+
+#### Frontend
+
+- [types/index.ts](../frontend/src/types/index.ts): `HealthResponse` gained `checks`, `problems` and `storage_backend`.
+- [StatusPage.tsx](../frontend/src/pages/StatusPage.tsx):
+  - The Runtime card shows the storage backend.
+  - A new **Dependencies** card lists each check with an OK or Missing badge, followed by the fix for each missing one.
+- [index.css](../frontend/src/index.css): a `badge danger` style and the fix list style.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 128 passed, 10 new in [tests/test_health.py](../tests/test_health.py) |
+| Healthy case | Every check true, no problems, status `healthy` |
+| Device | With `settings.DEVICE="cpu"` and CUDA detected, the report says `cuda` |
+| Model lists | Match the transcription and TTS services exactly |
+| Failures | Missing FFmpeg, Whisper, Supertonic, `ctranslate2`, `transformers` or unreachable storage each give `degraded` and exactly one problem with its fix |
+| Real report on this machine, in offline mode | Status `healthy`, every check true, device `cpu`, and all six speech models listed |
+| mypy (strict), ruff, prettier, `tsc`, `vite build` | Pass |
+
+#### Known limitations
+
+- **A backend counts as present when it is installed.** Whether its model files are downloaded and load correctly is only found out on first use. Probing that would make `/health` slow.
+- **`/health` always answers 200.** A container orchestrator that needs a failing status code would need a separate strict endpoint that returns 503 when degraded.

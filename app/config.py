@@ -38,7 +38,9 @@ class Settings(BaseSettings):
     TRANSLATION_MODEL: str = "JustFrederik/nllb-200-distilled-600M-ct2-int8"
 
     # Device settings
-    DEVICE: str = "cpu"  # Will be overridden by torch.cuda.is_available()
+    # Not used to pick the device: Whisper uses CUDA when torch detects it.
+    # /health reports the detected device (bug C8).
+    DEVICE: str = "cpu"
 
     # File settings
     MAX_FILE_SIZE: int = 52428800  # 50MB in bytes

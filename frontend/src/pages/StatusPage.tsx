@@ -2,6 +2,15 @@ import { useEffect, useState } from "react";
 import * as api from "../api/client";
 import { HealthResponse, TranslationModelsResponse } from "../types";
 
+const DEPENDENCY_LABELS: Record<string, string> = {
+  database: "Database (PostgreSQL)",
+  storage: "Media storage",
+  ffmpeg: "FFmpeg",
+  whisper: "Whisper (speech-to-text)",
+  supertonic: "Supertonic (text-to-speech)",
+  translation: "Translation (NLLB)",
+};
+
 export function StatusPage() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [translationInfo, setTranslationInfo] =
@@ -86,6 +95,41 @@ export function StatusPage() {
               {health ? `${health.app.name} ${health.app.version}` : "Loading"}
             </strong>
           </div>
+          {health?.storage_backend && (
+            <div className="metric-row">
+              <span>Storage</span>
+              <strong>
+                {health.storage_backend === "s3"
+                  ? "Garage (S3)"
+                  : "Local folder"}
+              </strong>
+            </div>
+          )}
+        </div>
+
+        <div className="glass-card">
+          <h2>Dependencies</h2>
+          {health?.checks ? (
+            <>
+              {Object.entries(health.checks).map(([name, ok]) => (
+                <div className="metric-row" key={name}>
+                  <span>{DEPENDENCY_LABELS[name] || name}</span>
+                  <span className={`badge ${ok ? "success" : "danger"}`}>
+                    {ok ? "OK" : "Missing"}
+                  </span>
+                </div>
+              ))}
+              {(health.problems || []).length > 0 && (
+                <ul className="dependency-fixes">
+                  {(health.problems || []).map((problem) => (
+                    <li key={problem.check}>{problem.fix}</li>
+                  ))}
+                </ul>
+              )}
+            </>
+          ) : (
+            <p>{health ? "Not reported by this backend." : "Loading..."}</p>
+          )}
         </div>
 
         <div className="glass-card">
