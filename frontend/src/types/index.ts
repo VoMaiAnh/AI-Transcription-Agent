@@ -89,6 +89,23 @@ export interface TranscriptionResult {
   model_type: "whisper" | "parakeet";
 }
 
+/** Lines that were sped up or shortened to fit their timing in a dub. */
+export interface FitReport {
+  lines: number;
+  sped_up: number;
+  cut: number;
+  max_tempo: number;
+  details: {
+    segment_id: number;
+    start: number;
+    text: string;
+    spoken_ms: number;
+    room_ms: number;
+    tempo: number;
+    cut_ms: number;
+  }[];
+}
+
 export interface TranslationResult {
   language: string;
   source_language: string | null;
@@ -102,6 +119,7 @@ export interface TranslationResult {
   tts_speed?: number | null;
   tts_duration?: number | null;
   tts_sample_rate?: number | null;
+  tts_fit_report?: FitReport | null;
 }
 
 export interface TranscriptionResponse {
@@ -126,6 +144,8 @@ export interface TranscriptionInfo {
   source_size?: number;
   subtitle_paths?: Record<string, string>;
   media_paths?: Record<string, string>;
+  /** Fit report of the last dub render, per track ("original", "es", ...). */
+  dub_reports?: Record<string, FitReport>;
   translations?: Record<string, TranslationResult>;
   model_used: string;
   model_type: "whisper" | "parakeet";

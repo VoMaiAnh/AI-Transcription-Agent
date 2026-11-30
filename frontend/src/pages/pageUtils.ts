@@ -1,3 +1,5 @@
+import { FitReport } from "../types";
+
 export const ALLOWED_MEDIA_EXTENSIONS = [
   ".mp3",
   ".wav",
@@ -31,6 +33,32 @@ export function formatTime(seconds: number) {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+}
+
+/** One-line summary of a dub fit report, e.g. "2 lines sped up, 1 cut short". */
+export function describeFit(report?: FitReport | null): string | null {
+  if (!report) return null;
+  if (report.sped_up === 0 && report.cut === 0) return "all lines fit";
+  const parts: string[] = [];
+  if (report.sped_up > 0) {
+    parts.push(
+      `${report.sped_up} ${report.sped_up === 1 ? "line" : "lines"} sped up`,
+    );
+  }
+  if (report.cut > 0) parts.push(`${report.cut} cut short`);
+  return parts.join(", ");
+}
+
+/** Tooltip listing the lines that were cut short, so their text can be shortened. */
+export function describeCutLines(
+  report?: FitReport | null,
+): string | undefined {
+  const cut = (report?.details || []).filter((line) => line.cut_ms > 0);
+  if (cut.length === 0) return undefined;
+  return [
+    "Too long even when sped up; shorten these lines:",
+    ...cut.map((line) => `${formatTime(line.start)}  ${line.text}`),
+  ].join("\n");
 }
 
 export function downloadBlob(blob: Blob, filename: string) {

@@ -41,6 +41,7 @@ from app.services.media_service import (
     create_dubbed_subtitled_video,
     create_dubbed_video,
     create_subtitled_video,
+    dub_track_name,
 )
 from app.storage import ObjectNotFoundError, get_storage, guess_media_type, keys
 from app.storage.base import content_disposition
@@ -67,6 +68,15 @@ def _get_transcription_or_404(transcription_id: str) -> dict[str, Any]:
     if transcription is None:
         raise HTTPException(status_code=404, detail="Transcription not found")
     return transcription
+
+
+def _dub_report_headers(transcription: dict[str, Any], track: str) -> dict[str, str]:
+    """Counts from the dub's fit report (bug C10), as response headers."""
+    report = (transcription.get("dub_reports") or {}).get(track) or {}
+    return {
+        "X-Dub-Lines-Sped-Up": str(report.get("sped_up", 0)),
+        "X-Dub-Lines-Cut": str(report.get("cut", 0)),
+    }
 
 
 def _stored_file_response(
@@ -473,6 +483,9 @@ def dub_video(
         headers={
             "X-Transcription-ID": transcription_id,
             "X-Track-Language": normalize_track_language(language),
+            **_dub_report_headers(
+                transcription, dub_track_name(language, target_language)
+            ),
         },
     )
 
@@ -544,5 +557,7 @@ def dub_and_subtitle_video(
             "X-Transcription-ID": transcription_id,
             "X-Track-Language": normalize_track_language(language),
             "X-Subtitle-Mode": subtitle_mode,
+            # The combined render always dubs the normalized track.
+            **_dub_report_headers(transcription, normalize_track_language(language)),
         },
     )

@@ -11,6 +11,8 @@ import {
 } from "../types";
 import {
   ALLOWED_MEDIA_EXTENSIONS,
+  describeCutLines,
+  describeFit,
   downloadBlob,
   formatFileSize,
   formatTime,
@@ -952,10 +954,14 @@ export function LiveEditorPage() {
               <strong>
                 {activeTranslation.language.toUpperCase()} track ready
               </strong>
-              <span>
+              <span title={describeCutLines(activeTranslation.tts_fit_report)}>
                 {activeTranslation.segments.length} translated segments -{" "}
                 {activeTranslation.tts_audio_path
-                  ? "audio generated"
+                  ? `audio generated${
+                      describeFit(activeTranslation.tts_fit_report)
+                        ? ` (${describeFit(activeTranslation.tts_fit_report)})`
+                        : ""
+                    }`
                   : "audio pending"}
               </span>
             </div>

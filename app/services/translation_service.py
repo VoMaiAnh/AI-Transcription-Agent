@@ -2,15 +2,13 @@
 Translation service for timestamp-preserving transcript translation.
 """
 
-import io
 from datetime import datetime
 from typing import Any, Optional, TypedDict, cast
 
 import numpy as np
-import scipy.io.wavfile as wavfile
-from pydub import AudioSegment, effects
 
 from app.config import settings
+from app.services.audio_fit import build_speech_track
 from app.models.transcription import (
     TranscriptionSegment,
     TranslationLanguageInfo,
@@ -353,6 +351,7 @@ def translate_transcription(
             "tts_speed",
             "tts_duration",
             "tts_sample_rate",
+            "tts_fit_report",
         ):
             if key in previous:
                 translation[key] = previous[key]
@@ -373,43 +372,6 @@ def get_translation_or_none(
         dict[str, dict[str, Any]], transcription.get("translations") or {}
     )
     return translations.get(target)
-
-
-def _audio_array_to_segment(audio_data: np.ndarray, sample_rate: int) -> AudioSegment:
-    """Convert float audio samples into a pydub audio segment."""
-    if audio_data.size == 0:
-        return AudioSegment.silent(duration=0)
-
-    clipped = np.clip(audio_data, -1.0, 1.0)
-    pcm = (clipped * 32767).astype(np.int16)
-    buffer = io.BytesIO()
-    wavfile.write(buffer, sample_rate, pcm)
-    buffer.seek(0)
-    return AudioSegment.from_file(buffer, format="wav")
-
-
-def _fit_audio_to_duration(audio: AudioSegment, target_ms: int) -> AudioSegment:
-    """Fit synthesized speech into a timestamp window."""
-    if target_ms <= 0:
-        return AudioSegment.silent(duration=0)
-    if len(audio) == 0:
-        return AudioSegment.silent(duration=target_ms)
-    if len(audio) > target_ms + 20:
-        playback_speed = len(audio) / target_ms
-        if 1.0 < playback_speed <= 2.0 and target_ms >= 150:
-            try:
-                audio = effects.speedup(
-                    audio,
-                    playback_speed=playback_speed,
-                    chunk_size=50,
-                    crossfade=10,
-                )
-            except Exception:
-                pass
-        audio = audio[:target_ms]
-    if len(audio) < target_ms:
-        audio += AudioSegment.silent(duration=target_ms - len(audio))
-    return audio
 
 
 @heavy_job()
@@ -446,16 +408,9 @@ def generate_translation_tts_audio(
         raise ValueError("Translated audio requires timestamped translated segments.")
 
     base_duration_ms = int(max(segment.end for segment in segments) * 1000)
-    audio_track = AudioSegment.silent(duration=base_duration_ms)
     normalized_tts_language = normalize_tts_language_code(target)
 
-    total_sample_rate = 0
-    for segment in segments:
-        text = segment.text.strip()
-        target_ms = max(0, int((segment.end - segment.start) * 1000))
-        if not text or target_ms == 0:
-            continue
-
+    def synthesize(text: str) -> tuple[np.ndarray, int]:
         audio_data, sample_rate, _duration = synthesize_audio(
             text=text,
             model_name=tts_model,
@@ -464,12 +419,14 @@ def generate_translation_tts_audio(
             pitch=1.0,
             language=normalized_tts_language,
         )
-        total_sample_rate = sample_rate
-        spoken_segment = _audio_array_to_segment(audio_data, sample_rate)
-        audio_track = audio_track.overlay(
-            _fit_audio_to_duration(spoken_segment, target_ms),
-            position=int(segment.start * 1000),
-        )
+        return audio_data, sample_rate
+
+    # Lines may use the silence before the next line, are time-stretched
+    # without a pitch change if needed, and are only shortened as a last
+    # resort, which the report records (bug C10).
+    audio_track, fit_report, total_sample_rate = build_speech_track(
+        segments, synthesize, base_duration_ms, can_extend=True
+    )
 
     # Stored under the project, not the TTS folder, so it can never show up as
     # a TTS history entry (bug C3).
@@ -485,4 +442,5 @@ def generate_translation_tts_audio(
     translation["tts_speed"] = speed
     translation["tts_duration"] = max(0.0, len(audio_track) / 1000)
     translation["tts_sample_rate"] = total_sample_rate or 44100
+    translation["tts_fit_report"] = fit_report.to_dict()
     return translation

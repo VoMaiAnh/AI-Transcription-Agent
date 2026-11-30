@@ -6,7 +6,6 @@ storage, FFmpeg writes its output there, and the result is uploaded back.
 Functions return the storage key of the rendered file.
 """
 
-import io
 import math
 import shutil
 import subprocess
@@ -14,10 +13,10 @@ from pathlib import Path
 from typing import Any, Optional, cast
 
 import numpy as np
-import scipy.io.wavfile as wavfile
-from pydub import AudioSegment, effects
+from pydub import AudioSegment
 
 from app.models.transcription import TranscriptionSegment
+from app.services.audio_fit import build_speech_track
 from app.services.subtitle_service import (
     ORIGINAL_TRACK,
     get_segments_from_transcription,
@@ -225,46 +224,11 @@ def create_subtitled_video(
         return _store_render(transcription_id, transcription, output_path, cache_key)
 
 
-def _audio_array_to_segment(audio_data: np.ndarray, sample_rate: int) -> AudioSegment:
-    """Convert float audio samples into a pydub segment."""
-    if audio_data.size == 0:
-        return AudioSegment.silent(duration=0)
-
-    clipped = np.clip(audio_data, -1.0, 1.0)
-    pcm = (clipped * 32767).astype(np.int16)
-
-    buffer = io.BytesIO()
-    wavfile.write(buffer, sample_rate, pcm)
-    buffer.seek(0)
-    return AudioSegment.from_file(buffer, format="wav")
-
-
-def _fit_audio_to_duration(audio: AudioSegment, target_ms: int) -> AudioSegment:
-    """Fit synthesized audio into a segment's timestamp window."""
-    if target_ms <= 0:
-        return AudioSegment.silent(duration=0)
-
-    if len(audio) == 0:
-        return AudioSegment.silent(duration=target_ms)
-
-    if len(audio) > target_ms + 20:
-        playback_speed = len(audio) / target_ms
-        if 1.0 < playback_speed <= 2.0 and target_ms >= 150:
-            try:
-                audio = effects.speedup(
-                    audio,
-                    playback_speed=playback_speed,
-                    chunk_size=50,
-                    crossfade=10,
-                )
-            except Exception:
-                pass
-        audio = audio[:target_ms]
-
-    if len(audio) < target_ms:
-        audio += AudioSegment.silent(duration=target_ms - len(audio))
-
-    return audio
+def dub_track_name(language: Optional[str], target_language: Optional[str]) -> str:
+    """Name of the track a dub request renders ("original", "es", ...)."""
+    if language is not None:
+        return normalize_track_language(language)
+    return (target_language or ORIGINAL_TRACK).lower().strip() or ORIGINAL_TRACK
 
 
 def _with_volume(audio: AudioSegment, volume: float) -> AudioSegment:
@@ -363,12 +327,7 @@ def _render_dubbed_video(
     if not segments:
         raise ValueError("No timed segments available for dubbing")
 
-    if language is not None:
-        target = normalize_track_language(language)
-    else:
-        target = (target_language or ORIGINAL_TRACK).lower().strip()
-    if not target:
-        target = ORIGINAL_TRACK
+    target = dub_track_name(language, target_language)
 
     output_dir = work / "out"
     output_dir.mkdir(exist_ok=True)
@@ -394,32 +353,36 @@ def _render_dubbed_video(
             )
         elif len(dubbed_track) > base_duration_ms:
             base_duration_ms = len(dubbed_track)
+        # The saved audio was fitted when it was generated; reuse its report.
+        saved = (transcription.get("translations") or {}).get(target) or {}
+        fit_report = saved.get("tts_fit_report")
     else:
-        dubbed_track = AudioSegment.silent(duration=base_duration_ms)
         tts_language = (
             target
             if target != ORIGINAL_TRACK
             else transcription.get("result", {}).get("language")
         )
 
-        for segment in segments:
-            target_ms = max(0, int((segment.end - segment.start) * 1000))
-            if target_ms == 0:
-                continue
-
+        def synthesize(text: str) -> tuple[np.ndarray, int]:
             audio_data, sample_rate, _duration = synthesize_audio(
-                text=segment.text.strip(),
+                text=text,
                 model_name=tts_model,
                 voice=voice,
                 speed=speed,
                 pitch=pitch,
                 language=tts_language,
             )
-            spoken_segment = _audio_array_to_segment(audio_data, sample_rate)
-            spoken_segment = _fit_audio_to_duration(spoken_segment, target_ms)
-            dubbed_track = dubbed_track.overlay(
-                spoken_segment, position=int(segment.start * 1000)
-            )
+            return audio_data, sample_rate
+
+        dubbed_track, report, _rate = build_speech_track(
+            segments, synthesize, base_duration_ms, can_extend=False
+        )
+        fit_report = report.to_dict()
+
+    # Which lines were sped up or shortened, per dubbed track (bug C10).
+    if fit_report is not None:
+        dub_reports = cast(dict[str, Any], transcription.setdefault("dub_reports", {}))
+        dub_reports[target] = fit_report
 
     if original_volume > 0 and len(source_audio) > 0:
         source_bed = source_audio[:base_duration_ms]

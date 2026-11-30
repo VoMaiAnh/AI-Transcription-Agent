@@ -2,7 +2,7 @@
 Transcription models and schemas
 """
 
-from typing import Optional, Literal
+from typing import Any, Optional, Literal
 from pydantic import BaseModel, Field
 
 
@@ -39,6 +39,8 @@ class TranslationResult(BaseModel):
     tts_speed: Optional[float] = None
     tts_duration: Optional[float] = None
     tts_sample_rate: Optional[int] = None
+    # Lines that were sped up or shortened to fit their timing (bug C10).
+    tts_fit_report: Optional[dict[str, Any]] = None
 
 
 class TranscriptionResponse(BaseModel):
@@ -71,6 +73,8 @@ class TranscriptionInfo(BaseModel):
     subtitle_paths: dict[str, str] = Field(default_factory=dict)
     media_paths: dict[str, str] = Field(default_factory=dict)
     translations: dict[str, TranslationResult] = Field(default_factory=dict)
+    # Fit report of the last dub render per track (bug C10).
+    dub_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class STTModelInfo(BaseModel):

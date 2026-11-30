@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import * as api from "../api/client";
 import { TranscriptionInfo } from "../types";
-import { downloadBlob, formatDate, formatTime } from "./pageUtils";
+import {
+  describeCutLines,
+  describeFit,
+  downloadBlob,
+  formatDate,
+  formatTime,
+} from "./pageUtils";
 
 const SUPERTONIC_MODEL = { id: "Supertone/supertonic-3", name: "Supertonic 3" };
 
@@ -207,6 +213,11 @@ export function DubbingStudioPage() {
   const segments =
     selectedTranslation?.segments || project?.result.segments || [];
   const canExportVideo = Boolean(project?.is_video && segments.length > 0);
+  // Last dub render of this track, or the fit of its saved translated audio.
+  const fitReport =
+    project?.dub_reports?.[trackLanguage] ??
+    selectedTranslation?.tts_fit_report ??
+    null;
   const selectedTrackHasAudio =
     trackLanguage === "original" ||
     Boolean(selectedTranslation?.tts_audio_path);
@@ -649,6 +660,11 @@ export function DubbingStudioPage() {
                 </span>
                 <span>{segments.length} timed segments</span>
                 <span>{trackLabel} track</span>
+                {describeFit(fitReport) && (
+                  <span title={describeCutLines(fitReport)}>
+                    Dub timing: {describeFit(fitReport)}
+                  </span>
+                )}
                 <span>{translationEntries.length} translations</span>
                 <span>{project.model_used}</span>
                 <span>{project.result.language || "Auto language"}</span>

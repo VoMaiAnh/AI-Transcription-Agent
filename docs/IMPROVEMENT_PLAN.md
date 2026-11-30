@@ -30,7 +30,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C7 | **Fixed 2026-11-30 (see section 8).** Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py](../app/main.py) | The built app fails on refresh or on shared links. |
 | C8 | **Fixed 2026-11-30 (see section 8).** `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [health.py](../app/health.py) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
 | C9 | **Fixed 2026-11-26 (see section 8).** Tests write to the real `uploads/transcriptions_index.json`. Index paths are computed at import time, so the `UPLOAD_DIR` monkeypatch comes too late. | [tests/conftest.py](../tests/conftest.py) | Running pytest can corrupt real archive data. |
-| C10 | The dub fitter cuts off speech. Audio more than 2x longer than its slot is sliced with `audio[:target_ms]`, and words are lost without a warning. | [media_service.py:201](../app/services/media_service.py#L201) | Dubs drop endings of sentences, often in translated tracks, which run longer. |
+| C10 | **Fixed 2026-11-30 (see section 8).** The dub fitter cuts off speech. Audio more than 2x longer than its slot is sliced with `audio[:target_ms]`, and words are lost without a warning. | [audio_fit.py](../app/services/audio_fit.py) | Dubs drop endings of sentences, often in translated tracks, which run longer. |
 
 ### 2.1 How to fix each critical bug
 
@@ -166,6 +166,8 @@ Return `DEVICE`, `checks` and `[m.id for m in stt_models()]`. Add `checks` to `H
 
 #### C10. Dubs lose words
 
+**Status: done.** Implemented as described in [app/services/audio_fit.py](../app/services/audio_fit.py), with two additions. Translated audio may let its last line run past the final subtitle, which pydub's overlay used to cut silently. The UI shows how many lines were sped up or cut short. See section 8.
+
 Create one shared helper, such as `app/services/audio_fit.py`, and delete the two copies of `_fit_audio_to_duration` and `_audio_array_to_segment`. The helper:
 
 1. Lets speech run into the silence before the next segment.
@@ -260,12 +262,12 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 
 - Fix C4 and C5. Store `file_path`, `format` and `size` on each TTS entry, add `GET /api/v1/tts/result/{id}/audio`, and delete the file on DELETE.
 - Pitch is validated and then ignored. Either implement it with FFmpeg (`asetrate` + `atempo`, or rubberband) or drop it from the API and UI. Do the same for `instruction`.
-- **Better time fitting (fixes C10).**
+- **Done 2026-11-30, except parallel synthesis and the per-segment cache (see section 8).** **Better time fitting (fixes C10).**
   - Time-stretch with FFmpeg `atempo` or rubberband instead of pydub `speedup`, which sounds choppy.
   - When even 2x does not fit, let speech borrow silence from the next gap.
   - Otherwise, return a per-segment warning list instead of cutting audio.
 - Synthesize segments in parallel or in batches. Cache per-segment audio by a hash of text, voice and speed, so a re-render only rebuilds changed segments.
-- Remove the duplicated helpers. `_audio_array_to_segment` and `_fit_audio_to_duration` exist in both media and translation services. `safe_remove_file` and `extract_audio_from_video` each exist twice.
+- **Partly done 2026-11-30:** the two audio helpers were merged into `audio_fit.py`. Remove the duplicated helpers. `_audio_array_to_segment` and `_fit_audio_to_duration` exist in both media and translation services. `safe_remove_file` and `extract_audio_from_video` each exist twice.
 
 ### 3.5 API quality and security
 
@@ -748,3 +750,54 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 - **A backend counts as present when it is installed.** Whether its model files are downloaded and load correctly is only found out on first use. Probing that would make `/health` slow.
 - **`/health` always answers 200.** A container orchestrator that needs a failing status code would need a separate strict endpoint that returns 503 when degraded.
+
+### 2026-11-30: C10 fixed, dubs no longer lose words
+
+**Summary.** Dubbed lines that are longer than their subtitle now play in full whenever there is room. When there is not, they are sped up without a change in pitch, and only as a last resort are they shortened. Every shortened line is reported instead of being cut silently. Nothing is committed yet.
+
+#### What was wrong
+
+- **The old fitter cut speech.** It sped speech up with pydub's chunk-based `speedup`, which sounds choppy and only works up to 2x, and then sliced the audio to the subtitle slot. A line 2x too long kept half its words, and a line more than 2x too long kept only the slot length.
+- **The silence was never used.** The silence between a line's subtitle end and the next line's start was never used.
+- **The last translated line was also cut.** pydub's `overlay` silently drops audio past the end of the base track. That track ended at the last subtitle, so the last translated line was cut too.
+- **The code existed twice.** Identical copies lived in the media and translation services.
+
+#### What changed
+
+- **New [app/services/audio_fit.py](../app/services/audio_fit.py)**, used by both the video dub and the translated audio. Each line goes through these steps:
+  1. It plays at normal speed if it ends before the next line starts.
+  2. Otherwise it is time-stretched with FFmpeg `atempo`, which keeps the pitch, up to `MAX_TEMPO = 1.5`. Without FFmpeg it falls back to pydub's speedup.
+  3. Only if it is still too long is it shortened, with a 60 ms fade-out, and recorded in the report.
+- **`build_speech_track()` places every line at its start time**, grows the track when a line runs past its end, and returns a fit report. Translated audio may let the last line run up to 2 s past the final subtitle. A video dub stays within the video length.
+- **The fit report** records which lines were sped up or cut and by how much, with each line's start and text: `lines`, `sped_up`, `cut`, `max_tempo` and `details`.
+  - Translated audio saves it as `tts_fit_report` on the translation. It is kept when the text is re-translated but the audio is not regenerated.
+  - Each dub render saves it under `dub_reports[<track>]` on the project. A dub that reuses saved translated audio reuses that audio's report.
+  - `POST /dub/{id}` and `POST /dub/{id}/subtitle` return the counts in `X-Dub-Lines-Sped-Up` and `X-Dub-Lines-Cut`.
+- The old `_fit_audio_to_duration` and `_audio_array_to_segment` copies were removed from both services.
+
+#### Frontend
+
+- [types/index.ts](../frontend/src/types/index.ts): new `FitReport` type, plus `tts_fit_report` on translations and `dub_reports` on projects.
+- [pageUtils.ts](../frontend/src/pages/pageUtils.ts): `describeFit()` gives a one-line summary such as "2 lines sped up, 1 cut short". `describeCutLines()` gives a tooltip listing the cut lines with their times.
+- **Live Editor:** the translation status reads, for example, "audio generated (1 line sped up)", and hovering lists any cut lines.
+- **Dubbing Studio:** the project strip shows "Dub timing: …" for the selected track, using the last render or the saved translated audio.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 143 passed, 15 new in [tests/test_audio_fit.py](../tests/test_audio_fit.py) |
+| Regression | 2 s of speech in a 1 s slot with 2 s of free time now plays in full at normal speed. The old fitter kept 1 s. |
+| Fitting rules | Unchanged when it fits; uses the gap first; sped up 1.25x when needed; capped at 1.5x with the overflow reported; never less room than its own slot when subtitles overlap |
+| Last line | Translated audio keeps a 2.5 s last line in full. A video dub caps it at the video end and reports the cut. |
+| Pitch | Real FFmpeg stretch of a 440 Hz tone by 1.25x gives 1,600 ms ± 40 ms, still at 440 Hz. A plain speed-up would give 550 Hz. |
+| No FFmpeg | Falls back to pydub and still shortens |
+| Full dub render through the API | A tiny generated video, with one line 1.5 s long in a 1.2 s gap, gives 200, `X-Dub-Lines-Sped-Up: 1`, `X-Dub-Lines-Cut: 0`, and the report saved on the project |
+| Translated audio | The report is saved on the translation, with the line's text |
+| mypy (strict), ruff, prettier, `tsc`, `vite build` | Pass |
+
+#### Known limitations
+
+- **Speech may continue past its subtitle into the following silence.** That is usually more natural than speeding up, but speech and subtitles can be slightly out of step in those gaps.
+- **Lines are still synthesized one at a time, and every render synthesizes all of them again.** Parallel synthesis and a per-line cache, from section 3.4, are still open.
+- **The Studio shows only a summary.** Showing fit status next to each line, so text can be fixed before rendering, belongs with the segment editor in section 4.4.
