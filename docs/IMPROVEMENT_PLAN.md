@@ -23,7 +23,7 @@ These are correctness bugs or places where the app claims something it does not 
 |---|---------|-------|--------|
 | C1 | "Parakeet TDT" is really Whisper `small`. The service loads `whisper.load_model("small")` and labels the result `parakeet`. | [parakeet_service.py](../app/services/parakeet_service.py) | README, UI, and `/health` all claim a model that is never used. `optimum`, `onnx` and `onnxruntime` are installed for nothing. |
 | C2 | **Fixed 2026-11-26 (see section 8).** Heavy inference runs inside `async def` routes. Whisper, NLLB, Supertonic and FFmpeg all block the event loop. | [routers/transcription.py](../app/routers/transcription.py), [routers/tts.py](../app/routers/tts.py) | While one job runs, the whole server freezes. That includes `/health` and the Archive. |
-| C3 | **Fixed 2026-11-26 (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
+| C3 | **Fixed 2026-11-26, completed 2026-11-30 with regression tests and legacy-data repair (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
 | C4 | **Partly fixed 2026-11-26 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
 | C5 | TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py:532](../app/services/tts_service.py#L532) | Korean or Japanese text with no language set is spoken with English rules. |
 | C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
@@ -75,7 +75,7 @@ Move slow work onto worker threads, and add one lock so parallel jobs don't over
 
 #### C3. Phantom TTS history entries
 
-**Status: done another way.** The move to Garage stores translated audio under `projects/<id>/audio/`, and the file-scanning recovery no longer exists. The migration script skips the existing phantom entries. See section 8. The steps below described the fix for the old file layout.
+**Status: done another way, completed 2026-11-30.** The move to Garage stores translated audio under `projects/<id>/audio/`, and the file-scanning recovery no longer exists. The migration script skips the existing phantom entries. It also repairs the 15 genuine TTS recordings that the old recovery had saved with no text and a duration of 0. Regression tests cover the bug. See section 8. The steps below described the fix for the old file layout.
 
 1. In [config.py](../app/config.py), add a `translation_audio_dir` property that returns `uploads/translation_audio`, like the other folder properties.
 2. Point `_translation_audio_path` in [translation_service.py](../app/services/translation_service.py) at that folder.
@@ -526,3 +526,40 @@ python -m app.main        # then open http://localhost:8000/health
 - **Waiting jobs occupy thread-pool threads.** A job waiting for a heavy-job slot holds a thread from FastAPI's pool, which has 40 threads. If dozens of heavy requests queue up at once, plain read requests also wait for a free thread. The job queue in 3.1 removes this, because requests then return a job id at once.
 - **Long requests can still hit timeouts.** A render still occupies one HTTP request until it finishes, so browser or proxy timeouts still apply to very long renders. The job queue fixes this too.
 - **The locks only work inside one process.** Running several API worker processes, for example `uvicorn --workers 4`, would need database-level locking instead.
+
+### 2026-11-30: C3 completed, regression tests and legacy-data repair
+
+**Summary.** The code fix for C3 shipped with the storage move on 2026-11-26. Translated audio goes to `projects/<id>/audio/translation_<lang>.wav`, and nothing rebuilds history from folder contents anymore. This entry adds regression tests and cleans up the legacy data the bug left behind. Nothing is committed yet.
+
+#### What the old data looked like
+
+The old `uploads/tts_index.json` holds 16 entries the old app rebuilt from bare audio files. They all have the model "Recovered from uploads", text "Recovered TTS audio: <file>.wav", and a duration and sample rate of 0.
+
+| Kind | Count | What happens on migration |
+|------|-------|---------------------------|
+| The real C3 phantom: translated Spanish audio for one project, with id `4a1d59a2-…_translation_es` | 1 | Skipped, because its id is not a UUID. That project's own record still points at the audio, which the migration copies to the project's audio folder. |
+| Genuine TTS recordings whose text was lost | 15 | **New:** the duration and sample rate are read from the WAV file, and the text becomes "Recovered TTS audio (the original text was not saved)". The audio is copied as before. |
+
+A dry run on the real archive reports 1 phantom skipped and 15 entries repaired. Spot checks of the files gave durations from 0.75 seconds to about 5.5 minutes, at 22,050 or 24,000 Hz.
+
+#### What changed
+
+- **Migration repair.** [scripts/migrate_legacy_archive.py](../scripts/migrate_legacy_archive.py) gained `wav_info()`, which uses the standard library `wave` module, and `repair_recovered_entry()`, plus a `tts_recovered_repaired` count in the summary. MP3 entries get the clearer label but keep their stored duration.
+- **Regression tests** in the new [tests/test_c3_translation_audio.py](../tests/test_c3_translation_audio.py):
+  - Generating translated audio stores it under the project and creates nothing under `tts/`.
+  - The same check through the API: after generating Spanish audio, the TTS history list stays empty, and the translated-audio route returns the WAV.
+  - Deleting a project removes its translated audio.
+  - Migrating a legacy index with one phantom and one recovered entry skips the phantom and repairs the other with the real duration and sample rate.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 55 passed, 4 new |
+| Real archive after tests | Unchanged, compared byte-for-byte against the backup |
+| Migration dry run on the real archive | 18 transcriptions, 24 TTS entries, 1 phantom skipped, 15 entries repaired, 60 files, 0 missing |
+| Pre-commit hooks on the changed files | Pass |
+
+#### Not needed
+
+- **No database cleanup.** The migration has not been run yet: there is no `.env` and no database. The phantom therefore never reached the new database, and the migration keeps it out.

@@ -12,6 +12,8 @@ object storage.
   once you have checked the app works with the migrated data.
 - Skips records whose id is not a UUID: these are test data written by old
   test runs (bug C9) and phantom TTS entries for translated audio (bug C3).
+- Repairs TTS entries the old app rebuilt from bare audio files: reads their
+  real duration and sample rate and labels them clearly (C3 fallout).
 - Skips records already in the database unless --force is given.
 """
 
@@ -22,10 +24,13 @@ import json
 import os
 import sys
 import uuid
+import wave
 from pathlib import Path
 from typing import Any, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
+RECOVERED_MODEL = "Recovered from uploads"
+RECOVERED_TEXT = "Recovered TTS audio (the original text was not saved)"
 os.chdir(ROOT)  # settings read .env from the working directory
 sys.path.insert(0, str(ROOT))
 
@@ -72,6 +77,7 @@ class Migration:
             "tts_migrated": 0,
             "tts_skipped_existing": 0,
             "tts_skipped_not_uuid": 0,
+            "tts_recovered_repaired": 0,
             "files_uploaded": 0,
             "bytes_uploaded": 0,
             "files_missing": 0,
@@ -168,6 +174,8 @@ class Migration:
                 self.upload(path, key)
                 migrated["file_key"] = key
                 migrated["output_format"] = output_format
+                if repair_recovered_entry(migrated, path):
+                    self.stats["tts_recovered_repaired"] += 1
                 break
         else:
             self.note_missing(tts_id, "tts audio", f"uploads/tts/{tts_id}.wav|mp3")
@@ -180,6 +188,34 @@ class Migration:
         if not self.dry_run:
             tts_cache[tts_id] = record
         self.stats["tts_migrated"] += 1
+
+
+def wav_info(path: Path) -> Optional[tuple[float, int]]:
+    """Return (duration in seconds, sample rate) of a PCM WAV file, or None."""
+    try:
+        with wave.open(str(path), "rb") as audio:
+            rate = audio.getframerate()
+            return (audio.getnframes() / rate if rate else 0.0), rate
+    except (wave.Error, EOFError, OSError):
+        return None
+
+
+def repair_recovered_entry(entry: dict[str, Any], audio_path: Path) -> bool:
+    """
+    Fill in what the old folder-scan recovery left blank (bug C3 fallout).
+
+    Entries the old app rebuilt from bare audio files have no text, a duration
+    of 0 and a sample rate of 0, so they looked broken in Archive. Read the
+    real duration and sample rate from the file and say plainly that the text
+    was not saved. Returns True when the entry was changed.
+    """
+    if entry.get("model") != RECOVERED_MODEL:
+        return False
+    entry["text"] = RECOVERED_TEXT
+    info = wav_info(audio_path) if audio_path.suffix.lower() == ".wav" else None
+    if info:
+        entry["duration"], entry["sample_rate"] = round(info[0], 3), info[1]
+    return True
 
 
 def load_index(name: str) -> list[dict[str, Any]]:
