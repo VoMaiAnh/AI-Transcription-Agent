@@ -27,7 +27,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C4 | **Fixed 2026-11-30 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
 | C5 | **Fixed 2026-11-30 (see section 8).** TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py](../app/services/tts_service.py) | Korean or Japanese text with no language set is spoken with English rules. |
 | C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
-| C7 | Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py:89](../app/main.py#L89) | The built app fails on refresh or on shared links. |
+| C7 | **Fixed 2026-11-30 (see section 8).** Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py](../app/main.py) | The built app fails on refresh or on shared links. |
 | C8 | `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [main.py:110](../app/main.py#L110) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
 | C9 | **Fixed 2026-11-26 (see section 8).** Tests write to the real `uploads/transcriptions_index.json`. Index paths are computed at import time, so the `UPLOAD_DIR` monkeypatch comes too late. | [tests/conftest.py](../tests/conftest.py) | Running pytest can corrupt real archive data. |
 | C10 | The dub fitter cuts off speech. Audio more than 2x longer than its slot is sliced with `audio[:target_ms]`, and words are lost without a warning. | [media_service.py:201](../app/services/media_service.py#L201) | Dubs drop endings of sentences, often in translated tracks, which run longer. |
@@ -123,6 +123,8 @@ normalized_language = None if lang in {"", "auto"} else normalize_language_code(
 `synthesize_audio` already runs `detect_language` when it receives `None`. Store the detected language in the cache entry so history shows it.
 
 #### C7. Production deep links return 404
+
+**Status: done.** Implemented as below, with three additions. Missing files and `assets/` paths return 404 instead of `index.html`. `HEAD` requests are supported. `index.html` is sent with `Cache-Control: no-cache`. See section 8.
 
 In [main.py](../app/main.py), replace the root route with a catch-all registered after the routers. It serves real files from `frontend/dist` and sends every other path to `index.html`.
 
@@ -656,3 +658,46 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 - **Latin-script languages other than Vietnamese are not told apart.** Spanish, German, French and the others fall back to English when detecting. Choose the language explicitly for them. A statistical detector such as `lingua-py` could close this gap at the cost of a new dependency.
 - **Bulgarian text is detected as Russian**, since both use Cyrillic without distinctive letters.
+
+### 2026-11-30: C7 fixed, deep links work in production
+
+**Summary.** With the built frontend served by FastAPI, refreshing or sharing a link such as `/editor/<id>`, `/studio/<id>` or `/archive` now loads the app instead of returning 404. Nothing is committed yet.
+
+#### What changed, in [app/main.py](../app/main.py)
+
+- **The old `/` route is replaced by one fallback route.** It is registered last, so every real API, docs and health route still wins. It answers `GET` and `HEAD`:
+
+  | Request | Answer |
+  |---------|--------|
+  | A real file in the build, such as `vite.svg` or `Logo/V2/...png` | The file, with its media type |
+  | Any other page path, such as `/editor/<id>` | `index.html` with `Cache-Control: no-cache`, so a new build is picked up on the next load. The React router then shows the right page. |
+  | A path that looks like a file (has an extension) but does not exist | 404. Answering with `index.html` would hide broken asset links behind a blank page. |
+  | `api/…`, `assets/…`, `docs/…`, `redoc/…`, `health`, `openapi.json` with no matching route | 404 JSON, as before |
+  | A path that resolves outside the build folder (`..`, encoded `%2e%2e`, a drive path such as `C:/…`) | 404 |
+  | No build present | `/` returns the API info JSON as before. Other paths return 404. |
+
+- The hashed `assets/` bundles keep their dedicated static mount. The separate `/Logo` mount from the "fix: Mount logo" commit is no longer needed, because the fallback serves every file in the build, the logo included.
+- `create_app()` takes an optional `frontend_dist` folder, so tests can use a temporary build.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 118 passed, 26 new in [tests/test_spa_fallback.py](../tests/test_spa_fallback.py) |
+| Deep links | `/`, `/editor`, `/editor/<id>`, `/studio/<id>`, `/archive`, `/status` and unknown pages return the app. `HEAD` works. |
+| Build files | `vite.svg`, the logo PNG and a JS bundle are served with the right types |
+| Missing files | 404 for a missing asset, image, logo or `favicon.ico`, never the app page |
+| API and docs | Unknown `api/` and `docs/` paths return JSON 404s. `/api/v1/list`, `/health`, `/docs` and `/openapi.json` still work. |
+| Path traversal | Four escape attempts, including encoded and Windows drive paths, return 404 and never the file outside the build |
+| No build | `/` returns the API info, and pages return 404 |
+| Real build in `frontend/dist` | Deep links load the app, the logo and favicon are served, the bundle referenced by `index.html` loads, and missing files and API paths return 404 |
+| mypy (strict), ruff | Pass |
+
+#### Known limitations
+
+- **Two status codes changed for wrong methods.** Both are covered by a test.
+  - `POST` to an unknown path, such as `/api/v1/typo`, now returns 405 instead of 404, because the fallback matches every path for `GET` only.
+  - `GET` on a POST-only API route, such as `/api/v1/transcribe`, now returns 404 instead of 405, because the fallback is a full match and refuses `api/` paths.
+
+  Clients only see this when calling the API wrongly.
+- **No browser test yet.** The checks above use the test client. A Playwright smoke test that reloads a deep link would cover the real browser path (see section 5).

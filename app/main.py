@@ -11,12 +11,12 @@ python -X utf8 -m app.main
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -27,6 +27,12 @@ from app.services.tts_service import get_available_models as get_available_tts_m
 from app.storage import get_storage
 
 logger = logging.getLogger("syncra")
+
+DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+# Paths the frontend fallback must never answer with index.html.
+RESERVED_PREFIXES = ("api/", "assets/", "docs/", "redoc/")
+RESERVED_PATHS = {"api", "health", "docs", "redoc", "openapi.json"}
 
 
 @asynccontextmanager
@@ -43,9 +49,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-def create_app() -> FastAPI:
+def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
     """
     Create and configure FastAPI application
+
+    Args:
+        frontend_dist: Folder with the built frontend. Defaults to
+            frontend/dist; tests pass a temporary folder.
 
     Returns:
         Configured FastAPI application
@@ -96,39 +106,11 @@ def create_app() -> FastAPI:
     app.include_router(transcription.router)
     app.include_router(tts.router)
 
-    # Mount static files for frontend (in production)
-    frontend_dist = Path(__file__).parent.parent / "frontend" / "dist"
-    frontend_assets = frontend_dist / "assets"
-
-    # 1. Mount the CSS/JS compiled assets
-    if frontend_assets.exists():
-        app.mount("/assets", StaticFiles(directory=str(frontend_assets)), name="assets")
-
-    # 2. FIX: Mount the Logo (and other public folders) explicitly without breaking root routing
-    logo_dir = frontend_dist / "Logo"
-    if logo_dir.exists():
-        app.mount("/Logo", StaticFiles(directory=str(logo_dir)), name="logos")
-
-    @app.get("/", response_class=HTMLResponse, response_model=None)
-    async def root(request: Request) -> HTMLResponse | dict[str, str]:
-        """
-        Root endpoint - serves the frontend application or API info
-        """
-        # Check if frontend exists
-        index_html = Path(__file__).parent.parent / "frontend" / "dist" / "index.html"
-
-        if index_html.exists():
-            with open(index_html, "r", encoding="utf-8") as f:
-                return HTMLResponse(content=f.read())
-
-        # Return API info if no frontend
-        return {
-            "name": settings.APP_NAME,
-            "version": settings.APP_VERSION,
-            "docs": "/docs",
-            "redoc": "/redoc",
-            "health": "/health",
-        }
+    # Built frontend (production). Hashed JS/CSS bundles get a static mount;
+    # everything else in the build is served by the fallback route at the end.
+    dist = (frontend_dist or DEFAULT_FRONTEND_DIST).resolve()
+    if (dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(dist / "assets")), name="assets")
 
     @app.get("/health")
     def health_check() -> dict[str, Any]:
@@ -160,7 +142,55 @@ def create_app() -> FastAPI:
             },
         }
 
+    # Must stay the last route: it matches every GET path not handled above.
+    @app.api_route(
+        "/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False
+    )
+    def frontend(full_path: str) -> Response:
+        """
+        Serve the single-page app so deep links work on refresh (bug C7).
+
+        Real files from the build (vite.svg, Logo/...) are returned as files.
+        Any other page path, such as /editor/<id> or /studio/<id>, gets
+        index.html and the React router takes over in the browser. API paths,
+        docs paths and missing files keep returning 404.
+        """
+        index_html = dist / "index.html"
+        if not index_html.is_file():
+            if full_path == "":
+                return JSONResponse(_api_info())
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path.startswith(RESERVED_PREFIXES) or full_path in RESERVED_PATHS:
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        candidate = (dist / full_path).resolve()
+        if not candidate.is_relative_to(dist):
+            # "..", absolute or drive paths that would leave the build folder.
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+
+        # A path that looks like a file (has an extension) is a missing asset,
+        # not a page: answering with index.html would hide the real error.
+        if "." in PurePosixPath(full_path).name:
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        # No caching, so a new build is picked up on the next page load.
+        return FileResponse(index_html, headers={"Cache-Control": "no-cache"})
+
     return app
+
+
+def _api_info() -> dict[str, str]:
+    """What "/" returns when no frontend build is present."""
+    return {
+        "name": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "docs": "/docs",
+        "redoc": "/redoc",
+        "health": "/health",
+    }
 
 
 # Create application instance
