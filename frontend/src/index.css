@@ -1799,6 +1799,36 @@ input[type="range"] {
   margin-top: 8px;
 }
 
+.tts-compose,
+.tts-output {
+  padding: 24px;
+}
+
+.tts-text-field {
+  margin-top: 18px;
+}
+
+.tts-text-field textarea {
+  min-height: 220px;
+  font-size: 15px;
+  line-height: 1.5;
+  text-transform: none;
+}
+
+.tts-error {
+  margin: 16px 0 0;
+}
+
+.tts-output .model-feature-panel,
+.tts-output .audio-player {
+  margin-top: 14px;
+}
+
+.tts-output a:not(.studio-button) {
+  color: var(--primary);
+  font-weight: 700;
+}
+
 .capitalize {
   text-transform: capitalize;
 }

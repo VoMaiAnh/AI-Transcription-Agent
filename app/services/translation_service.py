@@ -2,6 +2,7 @@
 Translation service for timestamp-preserving transcript translation.
 """
 
+import logging
 from datetime import datetime
 from typing import Any, Optional, TypedDict, cast
 
@@ -24,6 +25,7 @@ from app.concurrency import heavy_job
 from app.storage import get_storage, keys
 from app.storage.workspace import workspace
 
+logger = logging.getLogger("syncra")
 
 DEFAULT_TRANSLATION_MODEL = settings.TRANSLATION_MODEL
 DEFAULT_TRANSLATION_SOURCE_LANGUAGE = "en"
@@ -75,6 +77,14 @@ TRANSLATION_LANGUAGES: list[TranslationLanguage] = [
         "nllb_code": "vie_Latn",
         "tts_supported": True,
     },
+    # Subtitles only: Supertonic has no Chinese voice. Listed so Chinese
+    # transcripts, which Whisper produces, can be translated.
+    {
+        "code": "zh",
+        "name": "Chinese (Simplified)",
+        "nllb_code": "zho_Hans",
+        "tts_supported": False,
+    },
 ]
 
 LANGUAGE_ALIASES = {
@@ -113,6 +123,10 @@ LANGUAGE_ALIASES = {
     "ukrainian": "uk",
     "vie": "vi",
     "vietnamese": "vi",
+    "zho": "zh",
+    "chi": "zh",
+    "cmn": "zh",
+    "chinese": "zh",
 }
 
 TRANSLATION_MODEL_CACHE: dict[str, TranslationRuntime] = {}
@@ -198,8 +212,10 @@ def _load_translation_model(model_name: Optional[str] = None) -> TranslationRunt
             compute_type=DEFAULT_TRANSLATION_COMPUTE_TYPE,
         )
     except Exception as exc:
+        logger.exception("Loading translation model %s failed", selected_model)
         raise TranslationBackendUnavailableError(
-            f"Failed to load translation model '{selected_model}': {exc}"
+            f"Failed to load translation model '{selected_model}'. "
+            "See the server log for details."
         ) from exc
 
     TRANSLATION_MODEL_CACHE[selected_model] = {
@@ -386,6 +402,10 @@ def generate_translation_tts_audio(
 ) -> dict[str, Any]:
     """Generate timestamp-aligned TTS audio for a saved translation."""
     target = normalize_translation_language_code(target_language)
+    if not get_language_config(target)["tts_supported"]:
+        raise ValueError(
+            f"No text-to-speech voice for '{target}'. This language is subtitles only."
+        )
     translation = get_translation_or_none(transcription, target)
     if not translation:
         raise ValueError(f"No saved translation for language '{target}'")

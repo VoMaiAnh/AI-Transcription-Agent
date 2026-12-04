@@ -34,6 +34,10 @@ from app.storage import ObjectNotFoundError, get_storage, keys
 from app.storage.workspace import workspace
 
 
+class FFmpegNotFoundError(RuntimeError):
+    """Raised when a render needs FFmpeg and it is not on PATH."""
+
+
 class TranslationNotConfiguredError(RuntimeError):
     """Raised when a requested translation target is not available."""
 
@@ -48,7 +52,9 @@ def get_video_media_type(path: Path) -> str:
 def ensure_ffmpeg_available() -> None:
     """Raise a helpful error if FFmpeg is unavailable."""
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg is not installed or is not available on PATH")
+        raise FFmpegNotFoundError(
+            "FFmpeg is not installed or is not on PATH. Install FFmpeg to render videos."
+        )
 
 
 @heavy_job()

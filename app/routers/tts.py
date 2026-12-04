@@ -56,7 +56,6 @@ async def synthesize_tts_info() -> dict[str, Any]:
             "speed",
             "pitch",
             "language",
-            "instruction",
             "output_format",
         ],
         "backend": {
@@ -75,13 +74,11 @@ async def synthesize_tts(
         DEFAULT_TTS_VOICE, description="Supertonic voice preset: M1-M5 or F1-F5"
     ),
     speed: float = Form(1.0, description="Speech speed (0.7-2.0)"),
-    pitch: float = Form(1.0, description="Pitch adjustment (0.5-2.0)"),
+    pitch: float = Form(
+        1.0, description="Pitch shift, 0.5 (octave down) to 2.0 (octave up)"
+    ),
     language: Optional[str] = Form(
         None, description="Language name, or Auto/empty for auto-detection"
-    ),
-    instruction: Optional[str] = Form(
-        None,
-        description="Accepted for compatibility; ignored as a prompt by Supertonic",
     ),
     output_format: str = Form("wav", description="Output format: wav, mp3"),
 ) -> Response:
@@ -108,7 +105,6 @@ async def synthesize_tts(
         speed=speed,
         pitch=pitch,
         language=language,
-        instruction=instruction,
         output_format=normalized_output_format,
     )
 

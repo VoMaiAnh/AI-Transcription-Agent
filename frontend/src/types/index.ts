@@ -160,7 +160,6 @@ export interface TTSRequest {
   speed?: number;
   pitch?: number;
   language?: string | null;
-  instruction?: string | null;
   output_format?: "wav" | "mp3";
 }
 
@@ -172,7 +171,6 @@ export interface TTSCacheEntry {
   speed: number;
   pitch: number;
   language: string | null;
-  instruction?: string | null;
   duration: number;
   sample_rate: number;
   created_at: string;

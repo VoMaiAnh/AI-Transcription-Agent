@@ -1,358 +1,344 @@
-/**
- * Text-to-Speech Page
- */
-import { useMemo, useState, useEffect } from "react";
+import { FormEvent, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import * as api from "../api/client";
-import { TTSVoice } from "../types";
+import { TTSModel, TTSVoice } from "../types";
 
-const SUPERTONIC_MODEL = { id: "Supertone/supertonic-3", name: "Supertonic 3" };
+const MAX_CHARACTERS = 5000;
+const DEFAULT_MODEL_ID = "Supertone/supertonic-3";
 
-const SUPERTONIC_LANGUAGES = [
-  { code: "en", label: "English" },
-  { code: "es", label: "Spanish" },
-  { code: "fr", label: "French" },
-  { code: "de", label: "German" },
-  { code: "ja", label: "Japanese" },
-  { code: "ko", label: "Korean" },
-  { code: "pt", label: "Portuguese" },
-  { code: "ru", label: "Russian" },
-  { code: "ar", label: "Arabic" },
-  { code: "bg", label: "Bulgarian" },
-  { code: "cs", label: "Czech" },
-  { code: "da", label: "Danish" },
-  { code: "el", label: "Greek" },
-  { code: "et", label: "Estonian" },
-  { code: "fi", label: "Finnish" },
-  { code: "hi", label: "Hindi" },
-  { code: "hr", label: "Croatian" },
-  { code: "hu", label: "Hungarian" },
-  { code: "id", label: "Indonesian" },
-  { code: "it", label: "Italian" },
-  { code: "lt", label: "Lithuanian" },
-  { code: "lv", label: "Latvian" },
-  { code: "nl", label: "Dutch" },
-  { code: "pl", label: "Polish" },
-  { code: "ro", label: "Romanian" },
-  { code: "sk", label: "Slovak" },
-  { code: "sl", label: "Slovenian" },
-  { code: "sv", label: "Swedish" },
-  { code: "tr", label: "Turkish" },
-  { code: "uk", label: "Ukrainian" },
-  { code: "vi", label: "Vietnamese" },
-  { code: "na", label: "Unknown / fallback" },
-];
+// Labels for the language codes Supertonic 3 reports.
+const LANGUAGE_LABELS: Record<string, string> = {
+  en: "English",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  ja: "Japanese",
+  ko: "Korean",
+  pt: "Portuguese",
+  ru: "Russian",
+  ar: "Arabic",
+  bg: "Bulgarian",
+  cs: "Czech",
+  da: "Danish",
+  el: "Greek",
+  et: "Estonian",
+  fi: "Finnish",
+  hi: "Hindi",
+  hr: "Croatian",
+  hu: "Hungarian",
+  id: "Indonesian",
+  it: "Italian",
+  lt: "Lithuanian",
+  lv: "Latvian",
+  nl: "Dutch",
+  pl: "Polish",
+  ro: "Romanian",
+  sk: "Slovak",
+  sl: "Slovenian",
+  sv: "Swedish",
+  tr: "Turkish",
+  uk: "Ukrainian",
+  vi: "Vietnamese",
+  na: "Unknown / fallback",
+};
 
-const FALLBACK_VOICES: TTSVoice[] = [
-  {
-    id: "M1",
-    name: "Supertonic M1",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "M2",
-    name: "Supertonic M2",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "M3",
-    name: "Supertonic M3",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "M4",
-    name: "Supertonic M4",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "M5",
-    name: "Supertonic M5",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "F1",
-    name: "Supertonic F1",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "F2",
-    name: "Supertonic F2",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "F3",
-    name: "Supertonic F3",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "F4",
-    name: "Supertonic F4",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-  {
-    id: "F5",
-    name: "Supertonic F5",
-    language: "multilingual",
-    model_family: "supertonic",
-  },
-];
+const FALLBACK_LANGUAGES = Object.keys(LANGUAGE_LABELS);
+
+const VOICE_IDS = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"];
+
+const FALLBACK_VOICES = VOICE_IDS.map((id): TTSVoice => ({
+  id,
+  name: `Supertonic ${id}`,
+  language: "multilingual",
+  model_family: "supertonic",
+}));
+
+type SpeechResult = {
+  url: string;
+  ttsId: string;
+  duration: number;
+  format: "wav" | "mp3";
+  voice: string;
+  language: string;
+};
+
+function languageLabel(code: string) {
+  return LANGUAGE_LABELS[code] || code.toUpperCase();
+}
 
 export function TTSPage() {
   const [text, setText] = useState("");
-  const [model, setModel] = useState(SUPERTONIC_MODEL.id);
+  const [model, setModel] = useState<TTSModel | null>(null);
+  const [voices, setVoices] = useState<TTSVoice[]>(FALLBACK_VOICES);
   const [voice, setVoice] = useState("M1");
-  const [speed, setSpeed] = useState(1.0);
-  const [language, setLanguage] = useState("en");
+  const [language, setLanguage] = useState("");
+  const [speed, setSpeed] = useState(1);
+  const [pitch, setPitch] = useState(1);
   const [outputFormat, setOutputFormat] = useState<"wav" | "mp3">("wav");
-  const [loading, setLoading] = useState(false);
+  const [synthesizing, setSynthesizing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [duration, setDuration] = useState<number | null>(null);
-
-  const [availableVoices, setAvailableVoices] =
-    useState<TTSVoice[]>(FALLBACK_VOICES);
+  const [result, setResult] = useState<SpeechResult | null>(null);
 
   useEffect(() => {
-    api
-      .getTTSVoices()
-      .then((res) => setAvailableVoices(res.voices))
-      .catch(() => setAvailableVoices(FALLBACK_VOICES));
+    let active = true;
+
+    Promise.all([api.getTTSModels(), api.getTTSVoices()])
+      .then(([modelsData, voicesData]) => {
+        if (!active) return;
+        const defaultModel = modelsData.models.find(
+          (item) => item.id === modelsData.default_model,
+        );
+        setModel(defaultModel || modelsData.models[0] || null);
+        if (voicesData.voices.length > 0) {
+          setVoices(voicesData.voices);
+          setVoice(voicesData.default_voice || voicesData.voices[0].id);
+        }
+      })
+      .catch(() => {
+        // The fallback lists above still allow synthesis.
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const filteredVoices = useMemo(() => availableVoices, [availableVoices]);
-
+  // Free the previous audio when a new result replaces it, and on leaving.
   useEffect(() => {
-    if (!filteredVoices.some((item) => item.id === voice)) {
-      setVoice(filteredVoices[0]?.id || "M1");
-    }
-  }, [filteredVoices, voice]);
+    return () => {
+      if (result) URL.revokeObjectURL(result.url);
+    };
+  }, [result]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const languages = model?.languages.length
+    ? model.languages
+    : FALLBACK_LANGUAGES;
+  const trimmedText = text.trim();
 
-    if (!text.trim()) {
-      setError("Please enter text to synthesize");
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!trimmedText) {
+      setError("Enter some text to speak.");
       return;
     }
 
-    setLoading(true);
+    setSynthesizing(true);
     setError(null);
 
     try {
-      const { audioBlob, duration: audioDuration } = await api.synthesizeSpeech(
-        text,
-        {
-          model,
-          voice,
-          speed,
-          pitch: 1,
-          language,
-          instruction: null,
-          output_format: outputFormat,
-        },
-      );
-
-      const url = URL.createObjectURL(audioBlob);
-      setAudioUrl(url);
-      setDuration(audioDuration);
+      const response = await api.synthesizeSpeech(trimmedText, {
+        model: model?.id || DEFAULT_MODEL_ID,
+        voice,
+        speed,
+        pitch,
+        // Empty: the backend detects the language from the text.
+        language,
+        output_format: outputFormat,
+      });
+      setResult({
+        url: URL.createObjectURL(response.audioBlob),
+        ttsId: response.ttsId,
+        duration: response.duration,
+        format: outputFormat,
+        voice,
+        language: language ? languageLabel(language) : "Auto-detected",
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "TTS synthesis failed");
+      setError(err instanceof Error ? err.message : "Speech synthesis failed");
     } finally {
-      setLoading(false);
+      setSynthesizing(false);
     }
   };
 
-  const handleReset = () => {
+  const handleClear = () => {
     setText("");
-    setAudioUrl(null);
-    setDuration(null);
+    setResult(null);
     setError(null);
   };
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <h1>Text-to-Speech</h1>
-        <p>Convert text to natural-sounding speech using AI voice synthesis</p>
-      </div>
+    <div className="studio-grid editor-grid">
+      <section className="stage-column">
+        <form className="glass-card tts-compose" onSubmit={handleSubmit}>
+          <div className="card-header">
+            <div>
+              <h1>Text to Speech</h1>
+              <p>Type or paste text and Supertonic speaks it on this device.</p>
+            </div>
+            <span className="badge">
+              {text.length} / {MAX_CHARACTERS}
+            </span>
+          </div>
 
-      <div className="card">
-        <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="text">Text to Synthesize</label>
+          <label className="tts-text-field">
+            Text
             <textarea
-              id="text"
               value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder="Enter the text you want to convert to speech..."
-              maxLength={5000}
-              disabled={loading}
-              rows={6}
+              onChange={(event) => setText(event.target.value)}
+              placeholder="Enter the text you want to hear..."
+              maxLength={MAX_CHARACTERS}
+              rows={10}
+              disabled={synthesizing}
             />
-            <div className="char-count">{text.length} / 5000 characters</div>
-          </div>
+          </label>
 
-          <div className="form-row">
-            <div className="form-group">
-              <label htmlFor="model">TTS Model</label>
+          <div className="control-grid">
+            <label>
+              Voice
               <select
-                id="model"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                disabled={loading}
-              >
-                <optgroup label="Supertonic Models">
-                  <option value={SUPERTONIC_MODEL.id}>
-                    {SUPERTONIC_MODEL.name}
-                  </option>
-                </optgroup>
-              </select>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="voice">Voice</label>
-              <select
-                id="voice"
                 value={voice}
-                onChange={(e) => setVoice(e.target.value)}
-                disabled={loading}
+                onChange={(event) => setVoice(event.target.value)}
+                disabled={synthesizing}
               >
-                {filteredVoices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name} ({v.language})
+                {voices.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
                   </option>
                 ))}
               </select>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="language">Language</label>
+            </label>
+            <label>
+              Language
               <select
-                id="language"
                 value={language}
-                onChange={(e) => {
-                  setLanguage(e.target.value);
-                }}
-                disabled={loading}
+                onChange={(event) => setLanguage(event.target.value)}
+                disabled={synthesizing}
               >
-                {SUPERTONIC_LANGUAGES.map((item) => (
-                  <option key={item.code} value={item.code}>
-                    {item.label}
+                <option value="">Auto-detect</option>
+                {languages.map((code) => (
+                  <option key={code} value={code}>
+                    {languageLabel(code)}
                   </option>
                 ))}
               </select>
-            </div>
+            </label>
+            <label>
+              Format
+              <select
+                value={outputFormat}
+                onChange={(event) =>
+                  setOutputFormat(event.target.value as "wav" | "mp3")
+                }
+                disabled={synthesizing}
+              >
+                <option value="wav">WAV (uncompressed)</option>
+                <option value="mp3">MP3 (smaller)</option>
+              </select>
+            </label>
           </div>
 
-          <div className="form-row">
-            <div className="form-group">
-              <label>Speed: {speed.toFixed(1)}x</label>
+          <div className="control-grid two">
+            <label className="range-control">
+              <span>
+                Speed <strong>{speed.toFixed(2)}x</strong>
+              </span>
               <input
                 type="range"
                 min="0.7"
-                max="2.0"
-                step="0.1"
+                max="2"
+                step="0.05"
                 value={speed}
-                onChange={(e) => setSpeed(parseFloat(e.target.value))}
-                disabled={loading}
+                onChange={(event) => setSpeed(Number(event.target.value))}
+                disabled={synthesizing}
               />
-              <div className="range-labels">
-                <span>0.7x</span>
-                <span>2.0x</span>
-              </div>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="format">Format</label>
-              <select
-                id="format"
-                value={outputFormat}
-                onChange={(e) =>
-                  setOutputFormat(e.target.value as "wav" | "mp3")
-                }
-                disabled={loading}
-              >
-                <option value="wav">WAV (Uncompressed)</option>
-                <option value="mp3">MP3 (Compressed)</option>
-              </select>
-            </div>
+            </label>
+            <label className="range-control">
+              <span>
+                Pitch <strong>{pitch.toFixed(2)}x</strong>
+              </span>
+              <input
+                type="range"
+                min="0.5"
+                max="2"
+                step="0.05"
+                value={pitch}
+                onChange={(event) => setPitch(Number(event.target.value))}
+                disabled={synthesizing}
+              />
+            </label>
           </div>
 
-          {error && (
-            <div className="alert alert-error">
-              <span>⚠️</span> {error}
-            </div>
-          )}
+          {error && <div className="alert-card tts-error">{error}</div>}
 
-          <div className="form-actions">
+          <div className="button-row">
             <button
+              className="studio-button primary"
               type="submit"
-              className="btn btn-primary"
-              disabled={loading || !text.trim()}
+              disabled={synthesizing || !trimmedText}
             >
-              {loading ? "Synthesizing..." : "Synthesize"}
+              {synthesizing ? "Synthesizing" : "Synthesize"}
             </button>
-            {audioUrl && (
+            {(text || result) && (
               <button
+                className="studio-button"
                 type="button"
-                className="btn btn-secondary"
-                onClick={handleReset}
+                onClick={handleClear}
+                disabled={synthesizing}
               >
                 Clear
               </button>
             )}
           </div>
         </form>
+      </section>
 
-        {audioUrl && (
-          <div className="result-section">
-            <div className="result-header">
-              <h3>Generated Audio</h3>
-              {duration && (
-                <span className="badge">Duration: {duration.toFixed(2)}s</span>
-              )}
-            </div>
-
-            <div className="audio-container">
+      <section className="side-column">
+        <div className="glass-card tts-output">
+          <h2>Output</h2>
+          {result ? (
+            <>
               <audio
-                controls
-                src={audioUrl}
-                autoPlay
                 className="audio-player"
+                controls
+                autoPlay
+                src={result.url}
               />
-            </div>
+              <div className="metric-row">
+                <span>Duration</span>
+                <strong>{result.duration.toFixed(2)} s</strong>
+              </div>
+              <div className="metric-row">
+                <span>Voice</span>
+                <strong>{result.voice}</strong>
+              </div>
+              <div className="metric-row">
+                <span>Language</span>
+                <strong>{result.language}</strong>
+              </div>
+              <div className="button-row">
+                <a
+                  className="studio-button lime"
+                  href={result.url}
+                  download={`tts_${result.ttsId || Date.now()}.${result.format}`}
+                >
+                  Download {result.format.toUpperCase()}
+                </a>
+              </div>
+            </>
+          ) : (
+            <p>Your generated speech will play here.</p>
+          )}
+          <p>
+            Every result is saved. Replay or delete past results in the{" "}
+            <Link to="/archive">Archive</Link>.
+          </p>
+        </div>
 
-            <div className="result-actions">
-              <a
-                href={audioUrl}
-                download={`tts_${Date.now()}.${outputFormat}`}
-                className="btn btn-outline"
-              >
-                💾 Download Audio
-              </a>
+        {model && (
+          <div className="glass-card tts-output">
+            <h2>Engine</h2>
+            <div className="model-feature-panel">
+              <strong>{model.name}</strong>
+              <span>{model.description}</span>
+              <ul>
+                {(model.features || []).map((feature) => (
+                  <li key={feature}>{feature}</li>
+                ))}
+              </ul>
             </div>
           </div>
         )}
-      </div>
-
-      <div className="info-cards">
-        <div className="info-card">
-          <h4>Voice Options</h4>
-          <p>Built-in Supertonic voice styles</p>
-        </div>
-        <div className="info-card">
-          <h4>Speed Control</h4>
-          <p>Adjust playback speed (0.7x - 2.0x)</p>
-        </div>
-      </div>
+      </section>
     </div>
   );
 }

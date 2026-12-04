@@ -9,6 +9,7 @@ python -X utf8 -m app.main
 """
 
 import logging
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
@@ -24,7 +25,7 @@ from app.config import settings
 from app.db import init_db
 from app.health import build_health_report
 from app.routers import transcription, tts
-from app.services.transcription_service import DEVICE
+from app.services.transcription_service import get_device
 from app.services.tts_service import get_available_models as get_available_tts_models
 from app.storage import get_storage
 
@@ -48,7 +49,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             "and the S3_* settings in .env (see docs/IMPROVEMENT_PLAN.md).",
             storage.name,
         )
+    # Importing torch to find the device takes seconds. Do it in the background
+    # so the server answers at once and /health has the device soon after.
+    threading.Thread(target=_report_device, name="detect-device", daemon=True).start()
     yield
+
+
+def _report_device() -> None:
+    """Detect the inference device and print it under the startup banner."""
+    print(f"Device: {get_device()}")
 
 
 def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
@@ -81,7 +90,7 @@ def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
   - ONNX Runtime local inference
   - 31 supported language codes plus unknown-language fallback
   - Built-in voice styles M1-M5 and F1-F5
-  - Speed control for synthesis and first-pass dubbing
+  - Speed and pitch control for synthesis and first-pass dubbing
 
 ### Subtitle Generation
 - Generate SRT and VTT subtitle files from transcriptions
@@ -89,7 +98,6 @@ def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
 - Persist generated subtitle files for replay/download
 - Create soft-subtitle MKV outputs or burned-in MP4 outputs with FFmpeg
 - Generate first-pass dubbed videos from timestamp-aligned TTS segments
-- Dedicated Subtitle Generator tab for precise timestamps
         """,
         version=settings.APP_VERSION,
         lifespan=lifespan,
@@ -184,7 +192,6 @@ def main() -> None:
 
     print(f"Starting {settings.APP_NAME}...")
     print(f"Version: {settings.APP_VERSION}")
-    print(f"Device: {DEVICE}")
     print("")
     print("STT Models:")
     print(f"  Whisper (default): {settings.WHISPER_MODEL}")

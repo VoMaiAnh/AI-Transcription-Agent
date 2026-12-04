@@ -1,6 +1,6 @@
 # .pre-commit-config.yaml
 # Pre-commit hooks for FastAPI (Python) + ReactJS (Node/TypeScript) monorepo
-# Install: pip install pre-commit && pre-commit install
+# Install: pip install -r requirements-dev.txt && pre-commit install
 # Run all:  pre-commit run --all-files
 
 default_stages: [pre-commit]
@@ -104,15 +104,6 @@ repos:
         additional_dependencies:
           - prettier@^3
           - prettier-plugin-tailwindcss@latest  # remove if not using Tailwind
-
-  # ─────────────────────────────────────────────────
-  # DOCKER / CONTAINERS
-  # ─────────────────────────────────────────────────
-  - repo: https://github.com/hadolint/hadolint
-    rev: v2.13.1-beta
-    hooks:
-      - id: hadolint-docker
-        args: [--failure-threshold=warning]
 
   # ─────────────────────────────────────────────────
   # COMMIT MESSAGE (Conventional Commits)

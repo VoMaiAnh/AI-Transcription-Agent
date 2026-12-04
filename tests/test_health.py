@@ -46,7 +46,7 @@ def test_healthy_when_every_dependency_is_present(client, everything_installed):
 
 def test_reports_the_detected_device_not_the_setting(client, everything_installed, monkeypatch):
     monkeypatch.setattr(settings, "DEVICE", "cpu")
-    monkeypatch.setattr(transcription_service, "DEVICE", "cuda")
+    monkeypatch.setattr(transcription_service, "get_device", lambda: "cuda")
 
     assert client.get("/health").json()["device"] == "cuda"
 

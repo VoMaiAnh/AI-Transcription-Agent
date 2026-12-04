@@ -2,16 +2,15 @@
 Transcription service for audio/video to text conversion
 """
 
-import os
+import functools
+import logging
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Optional, TypedDict
 
-import torch
-import whisper
 from fastapi.concurrency import run_in_threadpool
-from pydub import AudioSegment
 
 from app.concurrency import heavy_job
 from app.config import settings
@@ -25,6 +24,8 @@ from app.services import parakeet_service
 from app.storage import get_storage, guess_media_type, keys
 from app.storage.workspace import workspace
 from app.utils.file_utils import safe_remove_file, sanitize_filename
+
+logger = logging.getLogger("syncra")
 
 ModelType = Literal["whisper", "parakeet"]
 
@@ -76,8 +77,19 @@ STT_MODELS: dict[str, STTModelConfig] = {
     },
 }
 
-# Device detection
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+@functools.cache
+def get_device() -> str:
+    """
+    Return "cuda" when torch sees a GPU, otherwise "cpu".
+
+    torch is imported here on first use instead of when this module loads, so
+    the API, the scripts and the tests start without paying for it.
+    """
+    import torch
+
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
 
 # Model caches
 MODEL_CACHE: dict[str, Any] = {}
@@ -106,37 +118,12 @@ def load_whisper_model(model_size: Optional[str] = None) -> Any:
     if cache_key in MODEL_CACHE:
         return MODEL_CACHE[cache_key]
 
-    model = whisper.load_model(model_size, device=DEVICE)
+    import whisper
+
+    model = whisper.load_model(model_size, device=get_device())
     MODEL_CACHE[cache_key] = model
 
     return model
-
-
-def convert_to_wav(file_path: str) -> str:
-    """
-    Convert audio file to WAV format (16kHz mono)
-
-    Args:
-        file_path: Path to audio file
-
-    Returns:
-        Path to converted WAV file
-
-    Raises:
-        HTTPException: If ffmpeg is not available
-    """
-    from fastapi import HTTPException
-
-    if not AudioSegment.converter:
-        raise HTTPException(
-            status_code=500,
-            detail="ffmpeg is not installed. Please install ffmpeg to process audio files.",
-        )
-
-    audio = AudioSegment.from_file(file_path)
-    wav_path = file_path.replace(os.path.splitext(file_path)[1], ".wav")
-    audio.export(wav_path, format="wav", parameters=["-ar", "16000", "-ac", "1"])
-    return wav_path
 
 
 def transcribe_with_whisper(
@@ -157,10 +144,16 @@ def transcribe_with_whisper(
     Returns:
         TranscriptionResult with text, language, and segments
     """
+    import whisper
+
     model = load_whisper_model(model_size)
+    # Decodes any audio or video file to 16 kHz mono with FFmpeg.
     audio = whisper.load_audio(file_path)
 
-    result = whisper.transcribe(model, audio, language=language, task=task, fp16=False)
+    # Half precision is only supported, and much faster, on the GPU.
+    result = whisper.transcribe(
+        model, audio, language=language, task=task, fp16=get_device() == "cuda"
+    )
 
     # Convert segments to Pydantic models
     segments = [
@@ -285,43 +278,19 @@ async def save_upload_file(file: Any, destination: Path) -> int:
     return total_size
 
 
-def extract_audio_from_video(video_path: str) -> str:
-    """
-    Extract audio from video file
-
-    Args:
-        video_path: Path to video file
-
-    Returns:
-        Path to extracted audio file
-
-    Raises:
-        HTTPException: If extraction fails
-    """
-    from fastapi import HTTPException
-
-    audio_path = str(video_path) + ".wav"
-
-    try:
-        import moviepy.editor as mp
-
-        video = mp.VideoFileClip(str(video_path))
-        video.audio.write_audiofile(
-            audio_path, codec="pcm_s16le", verbose=False, logger=None
-        )
-        video.close()
-        return audio_path
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error extracting audio: {str(e)}")
+# Both models decode the upload themselves, audio or video, with FFmpeg through
+# Whisper's ``load_audio``. That replaced the separate moviepy extraction and
+# pydub WAV conversion. These two helpers turn its failures into clear errors.
 
 
-def _prepare_audio(file_path: Path, file_extension: str, is_video: bool) -> str:
-    """Return a 16 kHz mono WAV path for the models, created next to the source."""
-    if is_video:
-        return extract_audio_from_video(str(file_path))
-    if file_extension != ".wav":
-        return convert_to_wav(str(file_path))
-    return str(file_path)
+def _is_ffmpeg_missing(exc: Exception) -> bool:
+    """True when decoding failed because the ffmpeg binary is not on PATH."""
+    return isinstance(exc, FileNotFoundError) and shutil.which("ffmpeg") is None
+
+
+def _is_decode_failure(exc: Exception) -> bool:
+    """True for Whisper's ``load_audio`` error on a file FFmpeg cannot read."""
+    return isinstance(exc, RuntimeError) and str(exc).startswith("Failed to load audio")
 
 
 async def process_transcription(
@@ -393,7 +362,7 @@ async def process_transcription(
         with workspace("transcribe-") as work:
             file_path = work / safe_filename
             saved_size = await save_upload_file(file, file_path)
-            # Everything after the upload blocks (audio conversion, the model,
+            # Everything after the upload blocks (decoding, the model,
             # storage and database calls), so it runs in a worker thread and
             # the event loop keeps serving other requests (bug C2).
             transcription_data = await run_in_threadpool(
@@ -414,7 +383,24 @@ async def process_transcription(
     except parakeet_service.ParakeetUnavailableError as e:
         raise HTTPException(status_code=501, detail=str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
+        if _is_ffmpeg_missing(e):
+            raise HTTPException(
+                status_code=500,
+                detail="FFmpeg is not installed. Install FFmpeg and add it to PATH to process media files.",
+            ) from e
+        if _is_decode_failure(e):
+            logger.warning("Could not decode %s: %s", safe_filename, e)
+            raise HTTPException(
+                status_code=400,
+                detail="Could not read audio from this file. It may be damaged or have no audio track.",
+            ) from e
+        # The raw error can hold server paths or model internals, so it only
+        # goes to the log.
+        logger.exception("Transcription of %s failed", safe_filename)
+        raise HTTPException(
+            status_code=500,
+            detail="Transcription failed. See the server log for details.",
+        ) from e
 
 
 def _transcribe_saved_upload(
@@ -439,15 +425,14 @@ def _transcribe_saved_upload(
     storage = get_storage()
 
     with heavy_job():
-        audio_path = _prepare_audio(file_path, file_extension, is_video)
         start_time = datetime.now()
         if model_type == "parakeet":
             result = transcribe_with_parakeet(
-                audio_path, language=language, model_name=model
+                str(file_path), language=language, model_name=model
             )
         else:
             result = transcribe_with_whisper(
-                audio_path, language=language, model_size=model, task=task
+                str(file_path), language=language, model_size=model, task=task
             )
         time_taken = (datetime.now() - start_time).total_seconds()
 

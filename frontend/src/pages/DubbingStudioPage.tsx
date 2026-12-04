@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import * as api from "../api/client";
 import { TranscriptionInfo } from "../types";
@@ -123,44 +123,47 @@ export function DubbingStudioPage() {
   const [generatingTrackAudio, setGeneratingTrackAudio] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
 
-  const clearBlobPreview = () => {
+  const clearBlobPreview = useCallback(() => {
     if (blobUrlRef.current) {
       URL.revokeObjectURL(blobUrlRef.current);
       blobUrlRef.current = null;
     }
-  };
+  }, []);
 
-  const loadProject = async (id: string) => {
-    setLoading(true);
-    setError(null);
-    setPreview(null);
-    setRenderedDownload(null);
-    setLastRenderAction(null);
-    clearBlobPreview();
+  const loadProject = useCallback(
+    async (id: string) => {
+      setLoading(true);
+      setError(null);
+      setPreview(null);
+      setRenderedDownload(null);
+      setLastRenderAction(null);
+      clearBlobPreview();
 
-    try {
-      const item = await api.getTranscription(id);
-      setProject(item);
-      setSourceUrl(api.getTranscriptionSourceUrl(item.id));
-      setTrackLanguage("original");
+      try {
+        const item = await api.getTranscription(id);
+        setProject(item);
+        setSourceUrl(api.getTranscriptionSourceUrl(item.id));
+        setTrackLanguage("original");
 
-      const mediaKey = chooseRenderedMediaKey(item.media_paths);
-      if (mediaKey) {
-        setRenderedUrl(api.getTranscriptionMediaUrl(item.id, mediaKey));
-        setRenderedLabel(mediaKey.replace(/_/g, " "));
-      } else {
+        const mediaKey = chooseRenderedMediaKey(item.media_paths);
+        if (mediaKey) {
+          setRenderedUrl(api.getTranscriptionMediaUrl(item.id, mediaKey));
+          setRenderedLabel(mediaKey.replace(/_/g, " "));
+        } else {
+          setRenderedUrl(null);
+          setRenderedLabel("Rendered output");
+        }
+      } catch (err) {
+        setProject(null);
+        setSourceUrl(null);
         setRenderedUrl(null);
-        setRenderedLabel("Rendered output");
+        setError(err instanceof Error ? err.message : "Failed to load project");
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setProject(null);
-      setSourceUrl(null);
-      setRenderedUrl(null);
-      setError(err instanceof Error ? err.message : "Failed to load project");
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [clearBlobPreview],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -204,7 +207,7 @@ export function DubbingStudioPage() {
       mounted = false;
       clearBlobPreview();
     };
-  }, [transcriptionId]);
+  }, [transcriptionId, loadProject, clearBlobPreview]);
 
   const translations = project?.translations || {};
   const translationEntries = Object.values(translations);

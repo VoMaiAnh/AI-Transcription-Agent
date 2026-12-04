@@ -3,6 +3,7 @@ import { useParams } from "react-router-dom";
 import * as api from "../api/client";
 import {
   TranscriptionResponse,
+  TranscriptionSegment,
   TranslationLanguage,
   TranslationModel,
   TranslationResult,
@@ -186,6 +187,28 @@ const FALLBACK_TRANSLATION_MODELS: TranslationModel[] = [
   },
 ];
 
+// Languages offered for transcription. Parakeet only knows 25 European
+// languages, so the list is narrowed when it is the selected model.
+const TRANSCRIPTION_LANGUAGES = [
+  { code: "en", label: "English", parakeet: true },
+  { code: "es", label: "Spanish", parakeet: true },
+  { code: "fr", label: "French", parakeet: true },
+  { code: "de", label: "German", parakeet: true },
+  { code: "zh", label: "Chinese", parakeet: false },
+  { code: "ja", label: "Japanese", parakeet: false },
+  { code: "ko", label: "Korean", parakeet: false },
+  { code: "pt", label: "Portuguese", parakeet: true },
+  { code: "ru", label: "Russian", parakeet: true },
+];
+
+// One shared empty list, so memoized values that depend on the segments do not
+// change on every render.
+const NO_SEGMENTS: TranscriptionSegment[] = [];
+
+function isParakeet(modelId: string) {
+  return modelId.startsWith("parakeet");
+}
+
 function mergeById<T extends { id: string }>(fallback: T[], remote: T[]): T[] {
   const merged = new Map<string, T>();
   fallback.forEach((item) => merged.set(item.id, item));
@@ -262,7 +285,8 @@ export function LiveEditorPage() {
   const activeTranslation =
     transcriptView === "original" ? null : translations[transcriptView] || null;
   const activeTranscriptText = activeTranslation?.text || result?.text || "";
-  const activeSegments = activeTranslation?.segments || result?.segments || [];
+  const activeSegments =
+    activeTranslation?.segments || result?.segments || NO_SEGMENTS;
 
   const fileKind = useMemo<"audio" | "video" | null>(() => {
     if (!file) return null;
@@ -592,7 +616,6 @@ export function LiveEditorPage() {
         speed,
         pitch: 1,
         language: activeTranslation?.language || ttsLanguage,
-        instruction: null,
         output_format: "wav",
       });
       if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -629,7 +652,7 @@ export function LiveEditorPage() {
     }
   };
 
-  const segments = Array.isArray(activeSegments) ? activeSegments : [];
+  const segments = Array.isArray(activeSegments) ? activeSegments : NO_SEGMENTS;
   const transcriptItems = useMemo(() => {
     if (segments.length > 0) {
       return segments.map((segment) => ({
@@ -731,22 +754,30 @@ export function LiveEditorPage() {
                 disabled={loading}
               >
                 <option value="">Auto-detect</option>
-                <option value="en">English</option>
-                <option value="es">Spanish</option>
-                <option value="fr">French</option>
-                <option value="de">German</option>
-                <option value="zh">Chinese</option>
-                <option value="ja">Japanese</option>
-                <option value="ko">Korean</option>
-                <option value="pt">Portuguese</option>
-                <option value="ru">Russian</option>
+                {TRANSCRIPTION_LANGUAGES.filter(
+                  (item) => item.parakeet || !isParakeet(model),
+                ).map((item) => (
+                  <option key={item.code} value={item.code}>
+                    {item.label}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
               Model
               <select
                 value={model}
-                onChange={(event) => setModel(event.target.value)}
+                onChange={(event) => {
+                  const nextModel = event.target.value;
+                  setModel(nextModel);
+                  // Parakeet rejects languages it does not know.
+                  const known = TRANSCRIPTION_LANGUAGES.find(
+                    (item) => item.code === language,
+                  );
+                  if (isParakeet(nextModel) && known && !known.parakeet) {
+                    setLanguage("");
+                  }
+                }}
                 disabled={loading}
               >
                 <option value="whisper-tiny">Whisper Tiny</option>

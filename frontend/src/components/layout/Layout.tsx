@@ -5,6 +5,7 @@ const navItems = [
   { to: "/", label: "Dashboard", icon: "DB" },
   { to: "/editor", label: "Live Editor", icon: "LE" },
   { to: "/studio", label: "Dubbing Studio", icon: "DS" },
+  { to: "/tts", label: "Text to Speech", icon: "TS" },
   { to: "/archive", label: "Archive", icon: "AR" },
   { to: "/status", label: "AI Status", icon: "AI" },
 ];

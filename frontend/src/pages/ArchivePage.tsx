@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import * as api from "../api/client";
 import { TranscriptionInfo, TTSCacheEntry } from "../types";
@@ -44,7 +44,7 @@ export function ArchivePage() {
   const [error, setError] = useState<string | null>(null);
   const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
 
-  const loadArchive = async () => {
+  const loadArchive = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
@@ -59,11 +59,11 @@ export function ArchivePage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadArchive();
-  }, []);
+  }, [loadArchive]);
 
   useEffect(() => {
     const handleResize = () => {

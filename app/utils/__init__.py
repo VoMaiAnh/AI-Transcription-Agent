@@ -1,3 +1,3 @@
 """
-Utility functions for audio processing and file handling
+File handling utilities
 """

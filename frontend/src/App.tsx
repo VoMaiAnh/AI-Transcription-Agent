@@ -6,6 +6,7 @@ import {
   DubbingStudioPage,
   LiveEditorPage,
   StatusPage,
+  TTSPage,
 } from "./pages";
 
 function App() {
@@ -27,7 +28,7 @@ function App() {
             path="/subtitles"
             element={<Navigate to="/studio" replace />}
           />
-          <Route path="/tts" element={<Navigate to="/editor" replace />} />
+          <Route path="/tts" element={<TTSPage />} />
           <Route path="/history" element={<Navigate to="/archive" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

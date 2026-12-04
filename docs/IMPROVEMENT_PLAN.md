@@ -1,6 +1,14 @@
 # SYNCRA Improvement Plan
 
-Review date: 2026-11-26. Scope: everything under `app/`, `frontend/src/`, `tests/`, and the tooling config.
+Review date: 2026-11-26, last updated 2026-12-04. Scope: everything under `app/`, `frontend/src/`, `tests/`, and the tooling config.
+
+**Status on 2026-12-04.** All ten critical findings (C1–C10) are fixed, and so are the Phase 0 quick wins and dead-code cleanup. What is still open:
+
+- **Backend foundations (3.1–3.5):** the job queue with progress events, model unloading, a retention policy for renders, Alembic migrations, the `/config`, `/storage` and segment `PATCH` endpoints, pagination, response models, upload probing, parallel or cached dub synthesis, and the translation features in 3.3.
+- **Frontend (section 4):** splitting the two large pages and the CSS, one catalog source, TanStack Query, an editable transcript, real progress, waveform and timeline, and the Studio items in 4.4 and 4.5.
+- **Delivery (section 5):** CI, a Dockerfile for the app, frontend tests, pinned versions, a license, and a full README tree update.
+
+Section 8 logs each fix with its verification.
 
 ## 1. What the app is
 
@@ -26,7 +34,7 @@ These are correctness bugs or places where the app claims something it does not 
 | C3 | **Fixed 2026-11-26, completed 2026-11-30 with regression tests and legacy-data repair (see section 8).** Translated dub audio is written into `uploads/tts/`. On startup, `load_tts_cache` "recovers" every WAV there as a TTS history entry. | `translation_service.py`, `tts_service.py` (before the change) | Phantom "Recovered TTS audio" rows appear in Archive and Dashboard. |
 | C4 | **Fixed 2026-11-30 (see section 8).** Deleting a TTS result leaves the audio file on disk. No endpoint serves a saved TTS file, and the cache entry does not store the file path. | [routers/tts.py](../app/routers/tts.py) | Disk leaks. Archive cannot replay TTS results. |
 | C5 | **Fixed 2026-11-30 (see section 8).** TTS auto-detect never runs. `process_tts` turns an empty language into `"en"` before `synthesize_audio` gets a chance to detect it. | [tts_service.py](../app/services/tts_service.py) | Korean or Japanese text with no language set is spoken with English rules. |
-| C6 | Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
+| C6 | **Fixed 2026-12-04 (see section 8).** Standalone text-to-speech has no reachable screen. `TTSPage` is not routed, and `/tts` redirects to the editor, which only speaks transcript text. | [App.tsx](../frontend/src/App.tsx) | A headline README feature is missing from the UI. |
 | C7 | **Fixed 2026-11-30 (see section 8).** Production deep links break. FastAPI serves `index.html` only at `/`, so refreshing `/editor/<id>` or `/studio/<id>` returns 404. | [main.py](../app/main.py) | The built app fails on refresh or on shared links. |
 | C8 | **Fixed 2026-11-30 (see section 8).** `/health` reports `settings.DEVICE`, which is always `"cpu"`, not the detected CUDA device. Its model list is hard-coded. It never checks for FFmpeg or installed backends. | [health.py](../app/health.py) | The AI Status page can show "healthy" while FFmpeg or Supertonic is missing. |
 | C9 | **Fixed 2026-11-26 (see section 8).** Tests write to the real `uploads/transcriptions_index.json`. Index paths are computed at import time, so the `UPLOAD_DIR` monkeypatch comes too late. | [tests/conftest.py](../tests/conftest.py) | Running pytest can corrupt real archive data. |
@@ -215,6 +223,8 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 
 #### C6. No text-to-speech screen
 
+**Status: done, 2026-12-04.** Steps 1–3 were done as written. For step 4, the old page was rewritten in the redesign's layout instead of restyled. It loads voices and languages from the API, offers Auto-detect, and gains a working Pitch slider. See section 8.
+
 1. In [App.tsx](../frontend/src/App.tsx), replace the `/tts` redirect with `<Route path="/tts" element={<TTSPage />} />`.
 2. Export `TTSPage` from [pages/index.ts](../frontend/src/pages/index.ts).
 3. Add `{ to: "/tts", label: "Text to Speech", icon: "TS" }` to `navItems` in [Layout.tsx](../frontend/src/components/layout/Layout.tsx).
@@ -239,8 +249,8 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
   - This removes the full-file rewrite on every change, the write races and the filename-recovery heuristics.
   - It also enables pagination, search (FTS5) and segment edits.
 - **Done 2026-11-26 with Garage (see section 8); the retention policy is still open.** **One storage layer.** `storage/local.py` exists but nothing uses it. Route all file access through it with fixed subfolders: `sources/`, `subtitles/`, `renders/`, `tts/`, `translation_audio/`. That fixes C3. Add a retention policy that auto-deletes renders older than N days.
-- **Lazy model loading with memory limits.** Model caches never evict, so Whisper large, NLLB and Supertonic can all sit in RAM at once. Add an LRU with a configurable budget and an `/api/v1/models/{id}/unload` endpoint. Also import `torch` and `whisper` lazily so startup is fast.
-- **Mostly done 2026-11-26 (see section 8).** The JSON cache loading is gone, and tables are created in a `lifespan` handler. Still at import time: the `torch` and `whisper` imports. **Startup side effects.** Move `load_*_cache()` and directory creation into a FastAPI `lifespan` handler instead of running them at import time. That fixes C9 and lets tests inject a temporary upload directory.
+- **Lazy model loading with memory limits.** *The lazy `torch` and `whisper` imports were done 2026-12-04 (see section 8); the LRU and the unload endpoint are still open.* Model caches never evict, so Whisper large, NLLB and Supertonic can all sit in RAM at once. Add an LRU with a configurable budget and an `/api/v1/models/{id}/unload` endpoint. Also import `torch` and `whisper` lazily so startup is fast.
+- **Done 2026-11-26, completed 2026-12-04 (see section 8).** The JSON cache loading is gone, and tables are created in a `lifespan` handler. Since 2026-12-04 `torch` and `whisper` are imported on first use, and the device is detected in a background thread at startup. **Startup side effects.** Move `load_*_cache()` and directory creation into a FastAPI `lifespan` handler instead of running them at import time. That fixes C9 and lets tests inject a temporary upload directory.
 
 ### 3.2 Speech-to-text
 
@@ -248,45 +258,45 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
   1. Implement real Parakeet TDT 0.6B v3 through an ONNX runtime package such as `onnx-asr` or through NeMo. Check licensing and Windows support first.
   2. Or rename the option to "Whisper Small (word timestamps)" and remove the Parakeet claims and unused deps.
 - **Consider faster-whisper** (CTranslate2, already a dependency for NLLB). It is usually much faster than `openai-whisper` on CPU, has built-in VAD and gives word timestamps.
-- Use `fp16=True` on CUDA. It is hard-coded to `False` today.
+- **Done 2026-12-04.** Use `fp16=True` on CUDA. It was hard-coded to `False`.
 - **Return word timestamps and confidence** per segment. They enable karaoke captions, low-confidence highlighting and precise re-timing.
-- **Replace moviepy with one FFmpeg call** to extract 16 kHz mono WAV. This drops a heavy dependency and removes the second WAV conversion step.
+- **Done 2026-12-04, another way.** **Replace moviepy with one FFmpeg call** to extract 16 kHz mono WAV. Both models already decode any audio or video with FFmpeg through Whisper's `load_audio`, so the separate moviepy extraction and pydub conversion were removed instead of replaced. moviepy is no longer a dependency.
 - Read limits (max size, formats) from config, and expose them at `GET /api/v1/config` so the frontend stops copying them.
 
 ### 3.3 Translation
 
-- Expose more languages. NLLB supports about 200, but only 16 are listed. Mark languages that are subtitle-only (no Supertonic voice) instead of hiding them.
+- Expose more languages. NLLB supports about 200, but only 17 are listed. Mark languages that are subtitle-only (no Supertonic voice) instead of hiding them. *Started 2026-12-04: Chinese was added as the first subtitle-only language (`tts_supported: false`), and translated audio for such a language is refused with a clear message.*
 - Allow re-translating a single segment and preserve manual edits on re-translate.
 - Add a glossary for terms that must not be translated, such as brand and product names.
 - Translate with context. Batch neighbouring segments so short fragments are not translated alone.
 
 ### 3.4 Text-to-speech and dubbing
 
-- Fix C4 and C5. Store `file_path`, `format` and `size` on each TTS entry, add `GET /api/v1/tts/result/{id}/audio`, and delete the file on DELETE.
-- Pitch is validated and then ignored. Either implement it with FFmpeg (`asetrate` + `atempo`, or rubberband) or drop it from the API and UI. Do the same for `instruction`.
+- **Done (C4 and C5, 2026-11-30).** Fix C4 and C5. Store `file_path`, `format` and `size` on each TTS entry, add `GET /api/v1/tts/result/{id}/audio`, and delete the file on DELETE.
+- **Done 2026-12-04 (see section 8).** Pitch is validated and then ignored. Either implement it with FFmpeg (`asetrate` + `atempo`, or rubberband) or drop it from the API and UI. Do the same for `instruction`. *Pitch is now applied with FFmpeg for TTS and dubbing. `instruction` was removed, since Supertonic cannot use it.*
 - **Done 2026-11-30, except parallel synthesis and the per-segment cache (see section 8).** **Better time fitting (fixes C10).**
   - Time-stretch with FFmpeg `atempo` or rubberband instead of pydub `speedup`, which sounds choppy.
   - When even 2x does not fit, let speech borrow silence from the next gap.
   - Otherwise, return a per-segment warning list instead of cutting audio.
 - Synthesize segments in parallel or in batches. Cache per-segment audio by a hash of text, voice and speed, so a re-render only rebuilds changed segments.
-- **Partly done 2026-11-30:** the two audio helpers were merged into `audio_fit.py`. Remove the duplicated helpers. `_audio_array_to_segment` and `_fit_audio_to_duration` exist in both media and translation services. `safe_remove_file` and `extract_audio_from_video` each exist twice.
+- **Done:** the two audio helpers were merged into `audio_fit.py` on 2026-11-30, and the second `safe_remove_file` and `extract_audio_from_video` went with `app/utils/audio_utils.py` on 2026-12-04. Remove the duplicated helpers. `_audio_array_to_segment` and `_fit_audio_to_duration` exist in both media and translation services. `safe_remove_file` and `extract_audio_from_video` each exist twice.
 
 ### 3.5 API quality and security
 
 - Use the response models that already exist (`TranscriptionResponse`, `TTSResponse`, `TranscriptionInfo`) as `response_model`.
-- Stop returning server file paths (`source_path`, `subtitle_paths`, `media_paths`) to the client. Return artifact keys and URLs instead.
+- **Done 2026-11-26 (storage keys instead of paths; TTS keys hidden since C4).** Stop returning server file paths (`source_path`, `subtitle_paths`, `media_paths`) to the client. Return artifact keys and URLs instead.
 - Paginate `/list` and `/tts/list`. Add a lightweight summary listing without full transcript text.
 - Add `PATCH /api/v1/transcription/{id}/segments` so edits can be saved (see 4.2).
-- CORS: `allow_origins=["*"]` together with `allow_credentials=True` is invalid per the CORS spec and too open. Default to the dev origin and read the list from `.env`.
+- **Done 2026-12-04.** CORS: `allow_origins=["*"]` together with `allow_credentials=True` is invalid per the CORS spec and too open. Default to the dev origin and read the list from `.env`.
 - Validate uploads by content as well as extension. Probe with `ffprobe` before saving the record.
-- Return sanitized error messages. Raw exception text currently leaks into `detail`.
-- Add a SPA fallback route for C7, and serve `vite.svg` and other root public files.
+- **Done 2026-12-04.** Return sanitized error messages. Raw exception text used to leak into `detail`. Messages written for users (bad input, a missing backend) are still passed on; FFmpeg output, storage keys and model errors now only go to the server log.
+- **Done (C7, 2026-11-30).** Add a SPA fallback route for C7, and serve `vite.svg` and other root public files.
 - Add optional API-key auth before anyone exposes the server beyond localhost.
 
 ### 3.6 Dead code to remove
 
-- `app/utils/audio_utils.py` and most of `app/utils/file_utils.py`, which nothing imports.
-- `app/storage/local.py`, unless it is adopted as the storage layer in 3.1.
+- **Done 2026-12-04.** `app/utils/audio_utils.py` and most of `app/utils/file_utils.py`, which nothing imports.
+- **No longer applies.** `app/storage/local.py`, unless it is adopted as the storage layer in 3.1. It was rewritten as the local storage backend on 2026-11-26.
 - Legacy `target_language` and Whisper-translate branches in the dub pipeline, once old clients are gone.
 
 ---
@@ -295,9 +305,9 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 
 ### 4.1 Structure
 
-- **Delete or merge the four unrouted pages.** `TranscriptionPage`, `TTSPage`, `HistoryPage` and `SubtitleGeneratorPage` hold about 1,400 lines that never render. Salvage `TTSPage` for C6.
+- **Done 2026-12-04.** **Delete or merge the four unrouted pages.** `TranscriptionPage`, `TTSPage`, `HistoryPage` and `SubtitleGeneratorPage` hold about 1,400 lines that never render. Salvage `TTSPage` for C6.
 - **Split the two big pages.** `LiveEditorPage.tsx` and `DubbingStudioPage.tsx` are each over 1,000 lines. Extract `MediaDropzone`, `TranscriptPanel`, `TranslationPanel`, `VoiceControls`, `Timeline`, `ExportPanel` and `ProjectLibrary`, plus hooks such as `useProject(id)` and `useModelCatalog()`.
-- **One source of truth for catalogs.** STT models, voices, TTS languages and translation languages are hard-coded in several pages. The Live Editor even lists `zh`, which translation does not support. Load them once from the API, through a context or TanStack Query, and delete the fallback copies.
+- **One source of truth for catalogs.** STT models, voices, TTS languages and translation languages are hard-coded in several pages. The Live Editor even listed `zh`, which translation did not support (fixed 2026-12-04 by adding Chinese to translation as subtitle-only). Load them once from the API, through a context or TanStack Query, and delete the fallback copies.
 - **Use TanStack Query for data fetching.** It handles caching, refetch after mutations, loading states and polling job status. It replaces the hand-written `mounted` flags.
 - **Split the CSS.** `index.css` is over 2,000 lines. Use CSS modules or co-located files per component, and keep design tokens in one file.
 
@@ -342,25 +352,25 @@ Today the transcript cannot be edited, even though the screen is called Live Edi
 ## 5. Quality, tooling and delivery
 
 - **Tests**
-  - Add a `conftest.py` that sets a temporary `UPLOAD_DIR` before any `app` import (fixes C9).
+  - **Done (C9).** Add a `conftest.py` that sets a temporary `UPLOAD_DIR` before any `app` import (fixes C9).
   - Add unit tests for dub fitting, language normalization and cache recovery.
   - Add API tests for TTS and translation routes with mocked models.
   - Add frontend tests with Vitest and React Testing Library, plus one Playwright smoke test.
 - **CI.** A GitHub Actions workflow running ruff, mypy, pytest, `tsc`, ESLint and `vite build` on every PR.
-- **Pre-commit fixes**
-  - The bandit hook points to `app/pyproject.toml`, which does not exist, so the hook fails.
-  - The mypy hook installs `sqlalchemy[mypy]`, which the app does not use.
-  - The hadolint hook has no Dockerfile to check.
-  - `no-commit-to-branch` blocks `main`, but all history is on `main`. Pick a branch workflow or drop the hook.
-- **Frontend lint.** The `lint` script calls ESLint, but ESLint and its plugins are not in `package.json`. Add them as devDependencies. Turn `react-hooks/exhaustive-deps` back on, since it is off and hides stale-closure bugs.
+- **Pre-commit fixes. Done 2026-12-04.**
+  - Resolved: the bandit hook points to `app/pyproject.toml`, which now exists.
+  - Resolved: the mypy hook installs `sqlalchemy[mypy]`, and the app now uses SQLAlchemy.
+  - Removed: the hadolint hook, which had no Dockerfile to check. Add it back with the Dockerfile.
+  - Kept: `no-commit-to-branch` on `main`. Work now happens on feature branches merged by pull request.
+- **Done 2026-12-04. Frontend lint.** The `lint` script calls ESLint, but ESLint and its plugins are not in `package.json`. Add them as devDependencies. Turn `react-hooks/exhaustive-deps` back on, since it is off and hides stale-closure bugs.
 - **Dependencies**
-  - Move `pytest`, `httpx` and `pre-commit` into a dev requirements file or a `pyproject.toml` extra.
-  - Remove `optimum`, `onnx` and `aiofiles` unless C1 option 1 needs them. `optimum` and `onnx` were removed with C1 on 2026-11-30. `aiofiles` remains.
+  - **Done 2026-12-04:** moved, with `moto`, into `requirements-dev.txt`. Move `pytest`, `httpx` and `pre-commit` into a dev requirements file or a `pyproject.toml` extra.
+  - **Done.** Remove `optimum`, `onnx` and `aiofiles` unless C1 option 1 needs them. `optimum` and `onnx` were removed with C1 on 2026-11-30, and `aiofiles` and `moviepy` on 2026-12-04.
   - Pin versions or adopt `uv` with a lockfile.
 - **Docker.** Add a Dockerfile with FFmpeg included, a volume for the Hugging Face model cache, and a `docker-compose.yml` with a CUDA variant.
 - **README**
-  - Update the project tree, which is missing the media, translation and Parakeet services and the page list.
-  - Fix the `/dub` example, which still sends `voice=default`.
+  - Update the project tree, which is missing the media, translation and Parakeet services and the page list. *(2026-12-04: only the `utils/` entry and `requirements-dev.txt` were updated.)*
+  - **Done 2026-12-04.** Fix the `/dub` example, which still sends `voice=default`.
   - Document the translation endpoints.
   - Choose a license, since the license section is still a placeholder.
 
@@ -392,12 +402,12 @@ Ordered roughly by value for a dubbing and subtitle studio.
 
 | Phase | Length | Contents |
 |-------|--------|----------|
-| 0. Stabilize | about 1 week | C1 decision, C2 threadpool fix, C3–C10, delete dead pages, restore a TTS screen, fix pre-commit and lint deps, safe test fixtures |
-| 1. Foundations | 2–3 weeks | SQLite, job queue with SSE progress, FFmpeg-only media path, storage layer, `/config` endpoint; frontend split into components, TanStack Query, real waveform and timeline, editable and savable segments |
+| 0. Stabilize | about 1 week | **Done 2026-12-04.** C1 decision, C2 threadpool fix, C3–C10, delete dead pages, restore a TTS screen, fix pre-commit and lint deps, safe test fixtures |
+| 1. Foundations | 2–3 weeks | PostgreSQL instead of SQLite (done), job queue with SSE progress, FFmpeg-only media path (done), storage layer (done), `/config` endpoint; frontend split into components, TanStack Query, real waveform and timeline, editable and savable segments |
 | 2. Studio quality | 3–4 weeks | Vocal separation, better time-stretch with per-segment fit report, subtitle styling and ASS, diarization with voice per speaker, batch and multi-language export |
 | 3. Platform | ongoing | Docker and CI, model manager, search and projects, live mic, optional LLM tools, auth and multi-user |
 
-Phase 0 has the best return for the effort. It removes the misleading Parakeet claim, stops the server from freezing during jobs, and fixes data and archive bugs users can already hit.
+Phase 0 had the best return for the effort. It removed the misleading Parakeet claim, stopped the server from freezing during jobs, and fixed data and archive bugs users could already hit. The job queue is the most valuable next step.
 
 ---
 
@@ -405,7 +415,7 @@ Phase 0 has the best return for the effort. It removes the misleading Parakeet c
 
 ### 2026-11-26: C9 fix, PostgreSQL archive, Garage media storage
 
-**Summary.** Tests can no longer touch the real archive. Archive records moved from two JSON files into PostgreSQL. Media files moved from `uploads/` folders into Garage, a self-hosted S3-compatible object store. FFmpeg and Whisper now work in a per-job scratch folder that is deleted when the job ends. Nothing is committed yet.
+**Summary.** Tests can no longer touch the real archive. Archive records moved from two JSON files into PostgreSQL. Media files moved from `uploads/` folders into Garage, a self-hosted S3-compatible object store. FFmpeg and Whisper now work in a per-job scratch folder that is deleted when the job ends. Committed as `5404d23`.
 
 #### C9: tests no longer write to the real archive
 
@@ -506,7 +516,7 @@ python -m app.main        # then open http://localhost:8000/health
 
 ### 2026-11-26: C2 fix, blocking work moved off the event loop
 
-**Summary.** A long transcription, translation, TTS run or render no longer freezes the server. Other requests, such as `/health`, the Archive list or video streaming, are answered while the job runs. Nothing is committed yet.
+**Summary.** A long transcription, translation, TTS run or render no longer freezes the server. Other requests, such as `/health`, the Archive list or video streaming, are answered while the job runs. Committed as `1ebea1c`.
 
 #### What changed
 
@@ -539,7 +549,7 @@ python -m app.main        # then open http://localhost:8000/health
 
 ### 2026-11-30: C3 completed, regression tests and legacy-data repair
 
-**Summary.** The code fix for C3 shipped with the storage move on 2026-11-26. Translated audio goes to `projects/<id>/audio/translation_<lang>.wav`, and nothing rebuilds history from folder contents anymore. This entry adds regression tests and cleans up the legacy data the bug left behind. Nothing is committed yet.
+**Summary.** The code fix for C3 shipped with the storage move on 2026-11-26. Translated audio goes to `projects/<id>/audio/translation_<lang>.wav`, and nothing rebuilds history from folder contents anymore. This entry adds regression tests and cleans up the legacy data the bug left behind. Committed as `d1f5621`.
 
 #### What the old data looked like
 
@@ -576,7 +586,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C4 completed, TTS audio playback
 
-**Summary.** Saved TTS results can now be played back, including from Archive, and the API no longer exposes internal storage keys. The other half of C4, storing the key and deleting the file with the entry, shipped on 2026-11-26. Nothing is committed yet.
+**Summary.** Saved TTS results can now be played back, including from Archive, and the API no longer exposes internal storage keys. The other half of C4, storing the key and deleting the file with the entry, shipped on 2026-11-26. Committed as `29f45eb`.
 
 #### Backend, in [app/routers/tts.py](../app/routers/tts.py)
 
@@ -618,7 +628,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C5 fixed, TTS language auto-detection
 
-**Summary.** Text-to-speech with no language, or with "Auto", now detects the language from the text instead of always using English. An explicit language always wins. Detection also became more reliable. Nothing is committed yet.
+**Summary.** Text-to-speech with no language, or with "Auto", now detects the language from the text instead of always using English. An explicit language always wins. Detection also became more reliable. Committed as `a747051`.
 
 #### Causes found
 
@@ -667,7 +677,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C7 fixed, deep links work in production
 
-**Summary.** With the built frontend served by FastAPI, refreshing or sharing a link such as `/editor/<id>`, `/studio/<id>` or `/archive` now loads the app instead of returning 404. Nothing is committed yet.
+**Summary.** With the built frontend served by FastAPI, refreshing or sharing a link such as `/editor/<id>`, `/studio/<id>` or `/archive` now loads the app instead of returning 404. Committed as `d8d704b`.
 
 #### What changed, in [app/main.py](../app/main.py)
 
@@ -710,7 +720,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C8 fixed, honest health check
 
-**Summary.** `/health` now reports the device Whisper really uses, the models the services really offer, and whether each dependency is present. The AI Status page shows the results, with a fix for anything missing. Nothing is committed yet.
+**Summary.** `/health` now reports the device Whisper really uses, the models the services really offer, and whether each dependency is present. The AI Status page shows the results, with a fix for anything missing. Committed as `65de836`.
 
 #### What changed
 
@@ -755,7 +765,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C10 fixed, dubs no longer lose words
 
-**Summary.** Dubbed lines that are longer than their subtitle now play in full whenever there is room. When there is not, they are sped up without a change in pitch, and only as a last resort are they shortened. Every shortened line is reported instead of being cut silently. Nothing is committed yet.
+**Summary.** Dubbed lines that are longer than their subtitle now play in full whenever there is room. When there is not, they are sped up without a change in pitch, and only as a last resort are they shortened. Every shortened line is reported instead of being cut silently. Committed as `29ffa3d`.
 
 #### What was wrong
 
@@ -806,7 +816,7 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 
 ### 2026-11-30: C1 fixed with the real NVIDIA Parakeet (option B)
 
-**Summary.** The "Parakeet TDT 0.6B v3" option now runs NVIDIA Parakeet TDT 0.6B v3. Until now it silently ran Whisper small. The model runs with ONNX Runtime through `onnx-asr`, so it needs neither NeMo nor a GPU. Nothing is committed yet.
+**Summary.** The "Parakeet TDT 0.6B v3" option now runs NVIDIA Parakeet TDT 0.6B v3. Until now it silently ran Whisper small. The model runs with ONNX Runtime through `onnx-asr`, so it needs neither NeMo nor a GPU. Committed as `be1d357`.
 
 #### How it works, in [app/services/parakeet_service.py](../app/services/parakeet_service.py)
 
@@ -842,5 +852,87 @@ A dry run on the real archive reports 1 phantom skipped and 15 entries repaired.
 - **Slower than expected on this CPU.** Parakeet int8 ran at about 2x real time here. That is faster than the Whisper small it replaces, but slower than Whisper base. Full precision might be faster on CPUs without fast int8 instructions. That was not tested, because it needs the 2.5 GB download.
 - **Some lines are very short.** When a width or duration break falls just before a sentence end, the sentence's last word can become a short line of its own, for example "brutal." at 0.5 s. A smarter break rule, preferring commas and avoiding one-word lines, would help.
 - **Old archive entries are mislabelled.** Transcriptions created before this change with the "Parakeet" option were really made by Whisper small. Their records still say `parakeet-tdt-0.6b`.
-- **Only Parakeet's 25 European languages are supported.** Other languages must use Whisper. The Live Editor's language list still offers Chinese, Japanese and Korean for every model, and the API now rejects them for Parakeet with a clear message.
+- **Only Parakeet's 25 European languages are supported.** Other languages must use Whisper. The API rejects them for Parakeet with a clear message. Since 2026-12-04 the Live Editor also hides Chinese, Japanese and Korean while Parakeet is selected.
 - **Language detection loads Whisper tiny** (72 MB, downloaded on first use). Choosing the language in the Live Editor skips it.
+
+### 2026-12-04: C6 fixed, Phase 0 quick wins and cleanup
+
+**Summary.** Text-to-speech has its own screen again. Pitch now works. CORS, error messages, Whisper precision and startup time were fixed. Dead code, unused pages and unused dependencies were removed. This closes Phase 0. Nothing is committed yet.
+
+#### C6: Text to Speech screen
+
+- [App.tsx](../frontend/src/App.tsx) routes `/tts` to the page instead of redirecting to the editor. [pages/index.ts](../frontend/src/pages/index.ts) exports it, and the sidebar in [Layout.tsx](../frontend/src/components/layout/Layout.tsx) gains a **Text to Speech** entry.
+- [TTSPage.tsx](../frontend/src/pages/TTSPage.tsx) was rewritten in the redesign's two-column layout:
+  - Text, up to 5,000 characters, with a counter.
+  - Voice, language and format. Voices and languages come from the API, with built-in lists as a fallback. **Auto-detect** sends an empty language, so the C5 detection runs.
+  - **Speed** and **Pitch** sliders.
+  - An output card with a player, duration, voice, language and a download button, plus the engine's description.
+  - A link to the Archive, where every result can be replayed (C4).
+- The old object URL is released when a new result replaces it, and when the page is left.
+- New `.tts-*` rules in [index.css](../frontend/src/index.css).
+
+#### Pitch and `instruction`
+
+- New `shift_pitch()` in [audio_fit.py](../app/services/audio_fit.py). FFmpeg runs `asetrate`, `aresample`, then `atempo`, so the pitch changes and the length stays the same. 2.0 is one octave up and 0.5 one octave down.
+- `synthesize_audio()` in [tts_service.py](../app/services/tts_service.py) applies it inside the heavy-job slot. Standalone TTS and dubbing both get it, because the dub routes already passed `pitch` through. A pitch of 1.0 never calls FFmpeg. Any other pitch without FFmpeg returns **501** with a fix hint, before synthesis starts.
+- `instruction` was removed from the synthesize route, the services, `TTSRequest`, `TTSCacheEntry`, the frontend client and the types. Supertonic cannot follow instructions, and the model metadata already said `supports_instructions: false`. Old clients that still send the field are not rejected; FastAPI ignores unknown form fields. Old records with the key still load, because Pydantic ignores extra fields.
+
+#### API quality (3.5)
+
+| Change | Where |
+|--------|-------|
+| **CORS.** The default is now `http://localhost:3000` and `http://127.0.0.1:3000` with credentials off, instead of `*` with credentials on. The dev server proxies `/api` and the built app is served by FastAPI, so normal use is same-origin anyway. Other origins go in `.env` as a JSON list. | [config.py](../app/config.py), [.env.example](../.env.example) |
+| **Render errors.** The new `_render_failure()` maps errors for the three render routes. Bad input stays 400 with its message. A missing translation backend or FFmpeg (new `FFmpegNotFoundError`) is 501. A missing source is 410. A storage object that is gone is 410 **without its key**. Anything else, including FFmpeg's stderr, is a generic 500, and the details go to the `syncra` log. | [routers/transcription.py](../app/routers/transcription.py), [media_service.py](../app/services/media_service.py) |
+| **Transcription errors.** A file FFmpeg cannot decode is now **400** "Could not read audio from this file", instead of a 500 that showed the raw error. A missing FFmpeg gets its install hint. Everything else is a generic 500 and is logged. | [transcription_service.py](../app/services/transcription_service.py) |
+| **TTS and translation model errors.** Load and synthesis failures no longer append the exception text. | [tts_service.py](../app/services/tts_service.py), [translation_service.py](../app/services/translation_service.py) |
+
+Messages written for users, such as "Unsupported translation language" or the Parakeet language list, are unchanged.
+
+#### Speech-to-text (3.1, 3.2)
+
+- **Lazy imports.** `torch` and `whisper` are imported on first use. The device comes from a cached `get_device()` instead of the module constant `DEVICE`. The `lifespan` handler detects the device in a background thread and prints it, so the server answers at once and `/health` has the device soon after. The device line left the startup banner, because printing it there would import torch before the server starts.
+- **Half precision on CUDA.** `fp16=get_device() == "cuda"`.
+- **No moviepy and no conversion step.** Whisper and Parakeet both decode the upload, audio or video, with FFmpeg through Whisper's `load_audio`. `extract_audio_from_video`, `convert_to_wav` and `_prepare_audio` were removed. Whisper used to decode a WAV that had just been converted, so one decoding pass per job is gone.
+
+#### Languages
+
+- **Chinese** (`zh`, NLLB `zho_Hans`) was added to translation as subtitle-only (`tts_supported: false`). Whisper's Chinese transcripts can now be translated. The Live Editor already lists only TTS-ready languages as targets. `generate_translation_tts_audio` refuses subtitle-only languages with a 400.
+- The Live Editor's transcription language list hides Chinese, Japanese and Korean while Parakeet is selected. Switching to Parakeet with one of them selected resets the choice to Auto-detect.
+
+#### Cleanup (3.6, 4.1, 5)
+
+| Removed or changed | Detail |
+|--------------------|--------|
+| `app/utils/audio_utils.py` | Deleted. Nothing imported it, and it held the second copies of `extract_audio_from_video` and the moviepy code. |
+| `app/utils/file_utils.py` | Trimmed to the two functions in use, `safe_remove_file` and `sanitize_filename`. |
+| `TranscriptionPage`, `HistoryPage`, `SubtitleGeneratorPage` | Deleted, about 1,060 lines that never rendered. Their routes already redirected. Their CSS rules were left for the CSS split in 4.1. |
+| [requirements.txt](../requirements.txt) | Removed `moviepy` and `aiofiles`. Moved `pytest`, `httpx`, `moto[s3]` and `pre-commit` to the new [requirements-dev.txt](../requirements-dev.txt), which includes the runtime file. |
+| [.pre-commit-config.yaml](../.pre-commit-config.yaml) | Removed the hadolint hook. The install line now points at `requirements-dev.txt`. |
+| [package.json](../frontend/package.json) | Added ESLint 9, the React, hooks, jsx-a11y and import plugins, and the TypeScript parser and plugin as devDependencies, with an updated lockfile. The `lint` script dropped `--ext`, which flat config rejects. |
+| [eslint.config.mjs](../eslint.config.mjs) | `react-hooks/exhaustive-deps` is on again, as `warn`. Lint uses `--max-warnings 0`, so a warning fails it. |
+| Hook dependencies | The Archive and Studio loaders are now `useCallback`s, and their effects list them. The Live Editor's empty segment list is a shared constant, so `transcriptItems` is not rebuilt on every render. |
+| [README.md](../README.md) | The `/dub` example uses `language` and `voice=M1`. The TTS example shows `pitch`. Added dev requirements, the TTS audio endpoint, the new screen, and the `utils/` tree entry. |
+| [main.py](../app/main.py) | The API description mentions pitch and drops the removed Subtitle Generator tab. |
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 195 passed, 3 skipped, up from 172 passed and 2 skipped. 24 new tests, 23 of them run, in [tests/test_tts_pitch.py](../tests/test_tts_pitch.py) and [tests/test_api_hardening.py](../tests/test_api_hardening.py). One health test now patches `get_device`. |
+| What the new tests cover | Pitch applied after synthesis with the duration recomputed; pitch 1.0 never touches FFmpeg; 501 without FFmpeg; the exact FFmpeg filter chain; `instruction` no longer stored; CORS allows the dev origin and refuses others; four render error kinds mapped without leaking a path or storage key; the embed route; decode failure → 400; missing FFmpeg → install hint; generic 500 hides details; `fp16` only on CUDA, with video passed straight to Whisper; `get_device` asks torch; importing `app.main` imports neither torch nor Whisper (in a subprocess); Chinese translation and its refused audio |
+| Skipped | The 3 tests that need a real FFmpeg, including the new pitch test that checks a 440 Hz tone comes out at 660 Hz. **FFmpeg is not installed on this machine**, so they did not run. |
+| ruff 0.11.12 (the pre-commit version), ruff format | Pass |
+| mypy 1.16.0 strict | 3 errors, in `db.py` and in `tts_service._normalize_generated_audio`. HEAD reports the same 3, so they come from the newer numpy and SQLAlchemy stubs in the test environment, not from this change. |
+| `tsc --noEmit`, `npm run lint` (with the hooks rule on), Prettier, `vite build` | Pass. ESLint linted all 15 frontend files. Before the fix, the hooks rule found 2 warnings. |
+| Smoke run of the real app, local storage and SQLite, with the new build | `/tts` serves the app. The TTS models route lists 32 languages. The translation catalog lists Chinese as subtitle-only. The synthesize info no longer lists `instruction`. A preflight from `localhost:3000` is allowed without credentials. torch was not imported. |
+
+The tests ran in a throwaway venv with only the light dependencies. This checkout had no `.venv` and no `node_modules`, and Node.js was not installed, so a portable Node 22 was used for the frontend checks.
+
+#### Known limitations
+
+- **Not tried in a browser.** The TTS page, the Parakeet language filter and the Studio and Archive hook changes passed type checks, lint and the build only.
+- **Pitch was not run through a real FFmpeg here.** The filter chain is tested with a mocked FFmpeg; the real-FFmpeg test skips on this machine.
+- **ESLint 9 is past its support window.** It matches the pre-commit hook (v9.28). Move both to ESLint 10 together.
+- **The license is still a placeholder.** Choosing one is the owner's decision.
+- **Dubbing a Chinese original track** still synthesizes with Supertonic's unknown-language fallback, as before. Only translated audio refuses subtitle-only languages.
+- **The TTS page keeps its own language labels**, a fifth copy of the catalog. One source of truth is still item 4.1.

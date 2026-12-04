@@ -422,7 +422,6 @@ export async function synthesizeSpeech(
     speed?: number;
     pitch?: number;
     language?: string | null;
-    instruction?: string | null;
     output_format?: "wav" | "mp3";
   },
 ): Promise<{
@@ -439,9 +438,6 @@ export async function synthesizeSpeech(
   formData.append("pitch", (options?.pitch ?? 1.0).toString());
   if (options?.language !== undefined) {
     formData.append("language", options.language || "");
-  }
-  if (options?.instruction !== undefined) {
-    formData.append("instruction", options.instruction || "");
   }
   formData.append("output_format", options?.output_format || "wav");
 

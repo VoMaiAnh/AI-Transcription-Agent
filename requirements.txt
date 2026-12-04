@@ -27,14 +27,10 @@ huggingface-hub
 onnx-asr[cpu,hub]>=0.12.0
 onnxruntime>=1.18.1
 
-# Video processing (for audio extraction)
-moviepy==1.0.3
+# Audio and video are decoded with the FFmpeg binary, which must be on PATH.
 
 # Utilities
 numpy>=1.26.4
-aiofiles>=23.2.1
 scipy>=1.10.0
-pytest>=8.0.0
-httpx>=0.26.0
-moto[s3]>=5.0
-pre-commit>=4.0.0
+
+# Tests and git hooks live in requirements-dev.txt.

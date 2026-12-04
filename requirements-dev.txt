@@ -1,0 +1,8 @@
+# Development tools: tests and git hooks. Install with
+#   pip install -r requirements-dev.txt
+-r requirements.txt
+
+pytest>=8.0.0
+httpx>=0.26.0
+moto[s3]>=5.0
+pre-commit>=4.0.0

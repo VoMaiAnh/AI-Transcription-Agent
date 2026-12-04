@@ -94,6 +94,62 @@ def time_stretch(audio: AudioSegment, rate: float) -> AudioSegment:
     return AudioSegment.from_file(io.BytesIO(completed.stdout), format="wav")
 
 
+# Pitch factors this close to 1.0 are inaudible and skipped.
+PITCH_EPSILON = 0.005
+
+
+def shift_pitch(audio_data: np.ndarray, sample_rate: int, factor: float) -> np.ndarray:
+    """
+    Raise (``factor`` > 1) or lower (< 1) the pitch of mono float samples
+    without changing their length. 2.0 is one octave up, 0.5 one octave down.
+
+    FFmpeg replays the samples at ``factor`` times the rate (``asetrate``),
+    which shifts the pitch and speeds them up, resamples back to the original
+    rate, then restores the length with ``atempo``. Needs FFmpeg.
+    """
+    if abs(factor - 1.0) < PITCH_EPSILON or audio_data.size == 0:
+        return audio_data
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("Changing the pitch needs FFmpeg, which is not installed")
+
+    samples = np.ascontiguousarray(audio_data, dtype="<f4")
+    filters = (
+        f"asetrate={sample_rate * factor:.0f},"
+        f"aresample={sample_rate},atempo={1 / factor:.4f}"
+    )
+    completed = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-filter:a",
+            filters,
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "pipe:1",
+        ],
+        input=samples.tobytes(),
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not completed.stdout:
+        message = completed.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(
+            f"FFmpeg pitch shift failed: {message[-1] if message else 'no output'}"
+        )
+    return np.frombuffer(completed.stdout, dtype="<f4").astype(np.float32)
+
+
 @dataclass
 class FitResult:
     """Outcome of fitting one line."""

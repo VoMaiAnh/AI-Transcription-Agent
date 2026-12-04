@@ -62,9 +62,9 @@ def build_health_report() -> dict[str, Any]:
         "checks": checks,
         "problems": problems,
         "storage_backend": get_storage().name,
-        # The device Whisper really runs on, detected at startup. The old
+        # The device Whisper really runs on, detected with torch. The old
         # report echoed settings.DEVICE, which is always "cpu".
-        "device": transcription_service.DEVICE,
+        "device": transcription_service.get_device(),
         "app": {"name": settings.APP_NAME, "version": settings.APP_VERSION},
         "stt": {
             "default_whisper": settings.WHISPER_MODEL,

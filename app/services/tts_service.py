@@ -2,7 +2,9 @@
 TTS (Text-to-Speech) service for text to audio synthesis.
 """
 
+import logging
 import os
+import shutil
 import uuid
 from collections import Counter
 from datetime import datetime
@@ -20,9 +22,11 @@ from app.models.tts import (
     TTSVoiceInfo,
 )
 from app.records import tts_cache
+from app.services.audio_fit import PITCH_EPSILON, shift_pitch
 from app.storage import get_storage, keys
 from app.storage.workspace import workspace
 
+logger = logging.getLogger("syncra")
 
 DEFAULT_TTS_MODEL = "Supertone/supertonic-3"
 DEFAULT_TTS_VOICE = "M1"
@@ -319,9 +323,11 @@ def load_tts_model(model_name: str) -> TTSModelRuntime:
     except TTSBackendUnavailableError as exc:
         raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:
+        logger.exception("Loading TTS model %s failed", model_name)
         raise HTTPException(
-            status_code=500, detail=f"Failed to load TTS model: {str(exc)}"
-        )
+            status_code=500,
+            detail="Failed to load the TTS model. See the server log for details.",
+        ) from exc
 
 
 def _normalize_generated_audio(audio: object) -> np.ndarray:
@@ -383,15 +389,20 @@ def synthesize_audio(
     speed: float = 1.0,
     pitch: float = 1.0,
     language: Optional[str] = None,
-    instruction: Optional[str] = None,
 ) -> tuple[np.ndarray, int, float]:
     """
     Synthesize speech from text using Supertonic 3.
 
-    The pitch and instruction arguments are accepted for API compatibility but
-    are not treated as prompts by Supertonic.
+    ``pitch`` shifts the voice up or down (0.5-2.0, 1.0 unchanged) with FFmpeg
+    after synthesis; the length of the speech stays the same.
     """
     from fastapi import HTTPException
+
+    if abs(pitch - 1.0) >= PITCH_EPSILON and shutil.which("ffmpeg") is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Changing the pitch needs FFmpeg. Install FFmpeg and add it to PATH, or use pitch 1.0.",
+        )
 
     normalized_language = resolve_language(language, text)
     normalized_voice = (voice or "").strip() or DEFAULT_TTS_VOICE
@@ -408,6 +419,9 @@ def synthesize_audio(
                 language=normalized_language,
                 speed=speed,
             )
+            if abs(pitch - 1.0) >= PITCH_EPSILON:
+                audio_array = shift_pitch(audio_array, sample_rate, pitch)
+                duration = float(audio_array.shape[0] / sample_rate)
 
         if audio_array.size == 0:
             raise HTTPException(
@@ -436,7 +450,11 @@ def synthesize_audio(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(exc)}")
+        logger.exception("TTS synthesis failed")
+        raise HTTPException(
+            status_code=500,
+            detail="TTS synthesis failed. See the server log for details.",
+        ) from exc
 
 
 def save_audio_to_file(
@@ -511,7 +529,6 @@ async def process_tts(
     speed: float = 1.0,
     pitch: float = 1.0,
     language: Optional[str] = None,
-    instruction: Optional[str] = None,
     output_format: str = "wav",
 ) -> tuple[str, bytes, float, int]:
     """Process a TTS request."""
@@ -554,7 +571,6 @@ async def process_tts(
         speed=speed,
         pitch=pitch,
         language=normalized_language,
-        instruction=instruction,
         output_format=output_format,
     )
 
@@ -566,7 +582,6 @@ def _synthesize_and_store(
     speed: float,
     pitch: float,
     language: str,
-    instruction: Optional[str],
     output_format: str,
 ) -> tuple[str, bytes, float, int]:
     """Synthesize, store the audio and save the history entry. Blocking."""
@@ -580,7 +595,6 @@ def _synthesize_and_store(
         speed=speed,
         pitch=pitch,
         language=normalized_language,
-        instruction=instruction,
     )
 
     with workspace("tts-") as work:
@@ -608,7 +622,6 @@ def _synthesize_and_store(
         speed=speed,
         pitch=pitch,
         language=normalized_language,
-        instruction=None,
         duration=duration,
         sample_rate=sample_rate,
         created_at=datetime.now().isoformat(),

@@ -3,6 +3,7 @@ Transcription Router
 Handles audio/video transcription endpoints using Whisper or Parakeet models
 """
 
+import logging
 from typing import Any, Optional
 
 from fastapi import (
@@ -37,6 +38,7 @@ from app.services.subtitle_service import (
     save_subtitle,
 )
 from app.services.media_service import (
+    FFmpegNotFoundError,
     TranslationNotConfiguredError,
     create_dubbed_subtitled_video,
     create_dubbed_video,
@@ -58,6 +60,8 @@ from app.services.translation_service import (
 )
 
 
+logger = logging.getLogger("syncra")
+
 # Router instance
 router = APIRouter(prefix="/api/v1", tags=["transcription"])
 
@@ -68,6 +72,31 @@ def _get_transcription_or_404(transcription_id: str) -> dict[str, Any]:
     if transcription is None:
         raise HTTPException(status_code=404, detail="Transcription not found")
     return transcription
+
+
+def _render_failure(exc: Exception) -> HTTPException:
+    """
+    Turn a render error into an HTTP error without leaking server details.
+
+    Messages written for users (bad input, a missing backend or source file)
+    are passed on. FFmpeg output and storage keys only go to the server log.
+    """
+    if isinstance(exc, (TranslationNotConfiguredError, FFmpegNotFoundError)):
+        return HTTPException(status_code=501, detail=str(exc))
+    if isinstance(exc, ObjectNotFoundError):
+        logger.warning("Render input missing from storage: %s", exc)
+        return HTTPException(
+            status_code=410,
+            detail="A file this project needs is no longer in storage",
+        )
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=410, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    logger.error("Render failed", exc_info=exc)
+    return HTTPException(
+        status_code=500, detail="Rendering failed. See the server log for details."
+    )
 
 
 def _dub_report_headers(transcription: dict[str, Any], track: str) -> dict[str, str]:
@@ -402,12 +431,8 @@ def embed_subtitle_in_video(
                 kwargs["language"] = language
             output_key = create_subtitled_video(**kwargs)
             save_transcription(transcription)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=410, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise _render_failure(exc) from exc
 
     return _stored_file_response(
         output_key,
@@ -435,7 +460,7 @@ def dub_video(
     ),
     speed: float = Form(1.0, description="Speech speed (0.7-2.0)"),
     pitch: float = Form(
-        1.0, description="Accepted for compatibility; ignored by Supertonic"
+        1.0, description="Voice pitch shift, 0.5 (octave down) to 2.0 (octave up)"
     ),
     original_volume: float = Form(
         0.15,
@@ -469,14 +494,8 @@ def dub_video(
                 whisper_model=whisper_model,
             )
             save_transcription(transcription)
-        except TranslationNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=410, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise _render_failure(exc) from exc
 
     return _stored_file_response(
         output_key,
@@ -508,7 +527,7 @@ def dub_and_subtitle_video(
     ),
     speed: float = Form(1.0, description="Speech speed (0.7-2.0)"),
     pitch: float = Form(
-        1.0, description="Accepted for compatibility; ignored by Supertonic"
+        1.0, description="Voice pitch shift, 0.5 (octave down) to 2.0 (octave up)"
     ),
     original_volume: float = Form(
         0.15,
@@ -542,14 +561,8 @@ def dub_and_subtitle_video(
                 whisper_model=whisper_model,
             )
             save_transcription(transcription)
-        except TranslationNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=410, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise _render_failure(exc) from exc
 
     return _stored_file_response(
         output_key,

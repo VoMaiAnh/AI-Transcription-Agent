@@ -75,9 +75,13 @@ class Settings(BaseSettings):
     # machines with enough cores, RAM or GPU memory.
     MAX_CONCURRENT_JOBS: int = 1
 
-    # CORS settings
-    CORS_ORIGINS: list[str] = ["*"]
-    CORS_ALLOW_CREDENTIALS: bool = True
+    # CORS settings. The Vite dev server proxies /api and the built app is
+    # served by FastAPI itself, so the browser normally makes same-origin
+    # requests and needs no CORS at all. Only list other front-end origins
+    # here, as JSON in .env: CORS_ORIGINS=["https://studio.example.com"].
+    # A "*" origin together with credentials is invalid per the CORS spec.
+    CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    CORS_ALLOW_CREDENTIALS: bool = False
     CORS_ALLOW_METHODS: list[str] = ["*"]
     CORS_ALLOW_HEADERS: list[str] = ["*"]
 

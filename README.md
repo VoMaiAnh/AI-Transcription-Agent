@@ -20,7 +20,8 @@ An AI-powered audio/video transcription and text-to-speech application using Whi
 ### Text-to-Speech (TTS)
 - **Supertonic 3** for ONNX Runtime on-device multilingual speech synthesis
 - **Built-in voice styles** M1-M5 and F1-F5 across 31 supported language codes
-- **Speed control** for customized output
+- **Speed and pitch control** for customized output
+- **Text to Speech screen** for speaking any text, with playback of past results in the Archive
 
 ### Web Interface
 - **Modern React frontend** with Vite for fast development
@@ -78,7 +79,6 @@ AI-Transcription-Agent/
 │   │   └── subtitle_service.py
 │   ├── utils/             # Utilities
 │   │   ├── __init__.py
-│   │   ├── audio_utils.py
 │   │   └── file_utils.py
 │   └── storage/           # File storage
 │       ├── __init__.py
@@ -96,6 +96,7 @@ AI-Transcription-Agent/
 │       └── types/
 ├── uploads/               # Uploaded files storage
 ├── requirements.txt       # Python dependencies
+├── requirements-dev.txt   # Tests and git hooks
 └── README.md
 ```
 
@@ -155,6 +156,12 @@ pip install git+https://github.com/openai/whisper.git
 
 ```bash
 pip install -r requirements.txt
+```
+
+To run the tests or the git hooks, install the development tools instead. They include everything above:
+
+```bash
+pip install -r requirements-dev.txt
 ```
 
 ### 6. Install FFmpeg
@@ -336,6 +343,7 @@ curl -X POST http://localhost:8000/api/v1/tts/synthesize \
   -F "voice=M1" \
   -F "language=en" \
   -F "speed=1.0" \
+  -F "pitch=1.0" \
   -o output.wav
 ```
 
@@ -361,10 +369,13 @@ Use `mode=hard` to burn subtitles into an MP4.
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/dub/{transcription_id} \
-  -F "target_language=en" \
-  -F "voice=default" \
+  -F "language=es" \
+  -F "voice=M1" \
+  -F "original_volume=0.15" \
   -o dubbed-video.mp4
 ```
+
+`language` is the track to dub: `original`, or a translation saved earlier with `POST /api/v1/transcription/{id}/translate`. Voices are `M1`-`M5` and `F1`-`F5`.
 
 ## API Endpoints
 
@@ -390,6 +401,7 @@ curl -X POST http://localhost:8000/api/v1/dub/{transcription_id} \
 | GET | `/api/v1/tts/voices` | List available voices |
 | POST | `/api/v1/tts/synthesize` | Synthesize speech from text |
 | GET | `/api/v1/tts/result/{id}` | Get TTS result by ID |
+| GET | `/api/v1/tts/result/{id}/audio` | Stream a saved TTS result's audio |
 | DELETE | `/api/v1/tts/result/{id}` | Delete TTS result |
 | GET | `/api/v1/tts/list` | List all TTS results |
 
