@@ -247,7 +247,7 @@ TTS_MODEL=Supertone/supertonic-3
 MAX_FILE_SIZE=52428800
 
 # Server settings
-HOST=0.0.0.0
+HOST=127.0.0.1
 PORT=8000
 DEBUG=true
 
@@ -296,8 +296,10 @@ python -m app.main
 Or using uvicorn directly:
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
+
+> **Network access.** The API has no login, so by default it only accepts connections from this computer. Anyone who can reach it can read and delete your archive. To use SYNCRA from another device, set `HOST=0.0.0.0` in `.env`, and only on a network you trust. `python -m app.main` prints a warning when it is open to the network.
 
 The API will be available at:
 - **API:** http://localhost:8000

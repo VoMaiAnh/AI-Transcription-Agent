@@ -22,8 +22,10 @@ class Settings(BaseSettings):
     APP_VERSION: str = "2.0.0"
     DEBUG: bool = False
 
-    # Server settings
-    HOST: str = "0.0.0.0"
+    # Server settings. The API has no login, so by default it only accepts
+    # connections from this computer. Set HOST=0.0.0.0 in .env to open it to
+    # your network, and only on a network you trust.
+    HOST: str = "127.0.0.1"
     PORT: int = 8000
 
     # STT Model settings

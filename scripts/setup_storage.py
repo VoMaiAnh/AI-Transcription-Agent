@@ -47,8 +47,9 @@ TTS_MODEL=Supertone/supertonic-3
 # Application settings
 MAX_FILE_SIZE=52428800
 
-# Server settings
-HOST=0.0.0.0
+# Server settings. 127.0.0.1 accepts connections from this computer only.
+# The API has no login; use 0.0.0.0 only on a network you trust.
+HOST=127.0.0.1
 PORT=8000
 DEBUG=true
 

@@ -2,7 +2,7 @@
 
 Review date: 2026-11-26, last updated 2026-12-04. Scope: everything under `app/`, `frontend/src/`, `tests/`, and the tooling config.
 
-**Status on 2026-12-04.** All ten critical findings (C1–C10) are fixed, and so are the Phase 0 quick wins, the dead-code cleanup and the frontend fixes that need no new backend. What is still open:
+**Status on 2026-12-05.** All ten critical findings (C1–C10) are fixed, and so are the Phase 0 quick wins, the dead-code cleanup, the frontend fixes that need no new backend, and the open network binding (S1). What is still open:
 
 - **Backend foundations (3.1–3.5):** the job queue with progress events, model unloading, a retention policy for renders, Alembic migrations, the `/config`, `/storage` and segment `PATCH` endpoints, pagination, response models, upload probing, parallel or cached dub synthesis, and the translation features in 3.3.
 - **Frontend (section 4):** splitting the two large pages and the CSS, one catalog source, TanStack Query, an editable transcript, real job progress, a real waveform and timeline, the Studio items in 4.4, per-panel errors, and the accessibility items in 4.5.
@@ -291,7 +291,7 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 - Validate uploads by content as well as extension. Probe with `ffprobe` before saving the record.
 - **Done 2026-12-04.** Return sanitized error messages. Raw exception text used to leak into `detail`. Messages written for users (bad input, a missing backend) are still passed on; FFmpeg output, storage keys and model errors now only go to the server log.
 - **Done (C7, 2026-11-30).** Add a SPA fallback route for C7, and serve `vite.svg` and other root public files.
-- Add optional API-key auth before anyone exposes the server beyond localhost.
+- **Done 2026-12-05 (S1, see section 8):** the server now listens on 127.0.0.1 by default and warns at startup when it is open to the network. Still open: add optional API-key auth before anyone exposes the server beyond localhost.
 
 ### 3.6 Dead code to remove
 
@@ -996,3 +996,35 @@ No backend files changed, so the backend tests were not rerun.
 - **Still open in section 4:** the decorative waveforms, the Studio's fixed timeline, real job progress and failed-job status, which need the job queue, disk use per folder, which needs a `/storage` endpoint, per-panel errors, and the accessibility items.
 - **Errors are still banners.** Toasts are used for results and copying. Errors stay in each page's banner until per-panel errors (4.5) are done.
 - **The dubbing pass still speaks one chunk.** Automatic chunking would need the audio of several requests joined in the browser; the Dubbing Studio already renders whole transcripts.
+
+### 2026-12-05: S1 fixed, the API no longer listens on the network by default
+
+**Summary.** The server defaulted to `HOST=0.0.0.0`, and the API has no login. Anyone on the same network, such as the same Wi-Fi, could list, download and delete the whole archive. The 2026-12-04 CORS fix does not help here, because CORS only limits browsers on other websites; `curl` and scripts ignore it. The server now listens on `127.0.0.1` unless the owner opts in. Nothing is committed yet.
+
+#### What changed
+
+| Where | Change |
+|-------|--------|
+| [config.py](../app/config.py) | `HOST` defaults to `127.0.0.1`, with a comment on when to use `0.0.0.0`. |
+| [scripts/setup_storage.py](../scripts/setup_storage.py) | The `.env` it generates had `HOST=0.0.0.0`, which would have overridden the safe default. It now writes `HOST=127.0.0.1`. |
+| [main.py](../app/main.py) | New `network_exposure_warning()`. `python -m app.main`, which the start scripts use, prints a warning under the banner when `HOST` is not a loopback address. The warning says what is at risk and how to close it. |
+| [vite.config.ts](../frontend/vite.config.ts) | The dev proxy targets `127.0.0.1:8000` instead of `localhost:8000`. The API listens on IPv4 only, and `localhost` can resolve to the IPv6 address `::1` first. |
+| [README.md](../README.md), [.env.example](../.env.example) | The sample `.env` and the uvicorn command use `127.0.0.1`. A "Network access" note explains how to open the server to other devices, and the risk. |
+| [main.py](../app/main.py) | The background "Device: ..." line is now one write, so it no longer runs into uvicorn's log line. |
+
+No `.env` exists in this checkout, so no local setting had to change. An existing `.env` created earlier by `setup_storage.py` still says `HOST=0.0.0.0`, and the startup warning now points it out.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| Test suite | 204 passed, 3 skipped, 8 new in [tests/test_network_exposure.py](../tests/test_network_exposure.py) |
+| What the new tests cover | The default is `127.0.0.1` with no `.env`; `HOST=0.0.0.0` from the environment still works; loopback addresses (`127.0.0.1`, `127.0.1.1`, `localhost`, `::1`) give no warning; `0.0.0.0`, `::` and a LAN address do, and the warning names the address and the fix |
+| Real start through `app.main.main()` (local storage, SQLite, torch stubbed) | uvicorn reported `http://127.0.0.1:8000`, and no warning was printed. `/health` on `127.0.0.1` returned 200. The same port on this machine's LAN address, `192.168.2.121`, refused the connection. |
+| Vite dev server on port 3000 | `/health` and `/api/v1/list` through the proxy returned 200 |
+| ruff, ruff format, `tsc`, ESLint, Prettier | Pass. mypy shows only the 3 known errors from the newer stubs (see the 2026-12-04 entry). |
+
+#### Known limitations
+
+- **There is still no login.** Anyone who sets `HOST=0.0.0.0` exposes everything. Optional API-key auth (3.5) is the next step for network use.
+- **`uvicorn app.main:app --host 0.0.0.0` bypasses the warning**, because it does not go through `main()`. The README now shows `127.0.0.1` in that command.

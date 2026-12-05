@@ -9,6 +9,7 @@ python -X utf8 -m app.main
 """
 
 import logging
+import sys
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -32,6 +33,9 @@ from app.storage import get_storage
 logger = logging.getLogger("syncra")
 
 DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+# Addresses that only accept connections from this computer.
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Paths the frontend fallback must never answer with index.html.
 RESERVED_PREFIXES = ("api/", "assets/", "docs/", "redoc/")
@@ -57,7 +61,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 def _report_device() -> None:
     """Detect the inference device and print it under the startup banner."""
-    print(f"Device: {get_device()}")
+    # One write, so the line cannot interleave with uvicorn's log output.
+    sys.stdout.write(f"Device: {get_device()}\n")
+    sys.stdout.flush()
 
 
 def create_app(frontend_dist: Optional[Path] = None) -> FastAPI:
@@ -186,6 +192,23 @@ def _api_info() -> dict[str, str]:
 app = create_app()
 
 
+def network_exposure_warning(host: str) -> Optional[str]:
+    """
+    A warning when the server is reachable from other machines, else None.
+
+    The API has no login, so anyone who can reach it can read and delete the
+    whole archive.
+    """
+    if host in LOOPBACK_HOSTS or host.startswith("127."):
+        return None
+    return (
+        f"WARNING: listening on {host}, so other devices on your network can "
+        "reach this server. The API has no login: anyone who can reach it can "
+        "read and delete your archive. Set HOST=127.0.0.1 in .env unless you "
+        "need network access."
+    )
+
+
 def main() -> None:
     """Run the application with uvicorn"""
     import uvicorn
@@ -205,6 +228,10 @@ def main() -> None:
     print(f"Database: {settings.DATABASE_URL.split('@')[-1]}")
     print(f"API available at: http://localhost:{settings.PORT}")
     print(f"Docs available at: http://localhost:{settings.PORT}/docs")
+    warning = network_exposure_warning(settings.HOST)
+    if warning:
+        print("")
+        print(warning)
 
     uvicorn.run(
         "app.main:app", host=settings.HOST, port=settings.PORT, reload=settings.DEBUG
