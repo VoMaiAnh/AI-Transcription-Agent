@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import * as api from "../api/client";
+import { useFeedback } from "../components/feedback/Feedback";
 import { TranscriptionInfo, TTSCacheEntry } from "../types";
 import { downloadBlob, formatDate } from "./pageUtils";
 
@@ -15,7 +16,22 @@ type ArchiveItem = {
   detail: string;
   hasSubtitles: boolean;
   hasAudio: boolean;
+  /** Full text searched besides the name: the transcript and translations, or the TTS text. */
+  text: string;
 };
+
+const SNIPPET_RADIUS = 60;
+
+/** A short excerpt of ``text`` around the first match of ``query``. */
+function matchSnippet(text: string, query: string): string | null {
+  const index = text.toLowerCase().indexOf(query);
+  if (index < 0) return null;
+  const start = Math.max(0, index - SNIPPET_RADIUS);
+  const end = Math.min(text.length, index + query.length + SNIPPET_RADIUS);
+  return `${start > 0 ? "…" : ""}${text.slice(start, end).trim()}${
+    end < text.length ? "…" : ""
+  }`;
+}
 
 const getArchivePageSize = () => {
   if (typeof window === "undefined") {
@@ -43,6 +59,7 @@ export function ArchivePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
+  const { confirm, notify } = useFeedback();
 
   const loadArchive = useCallback(async () => {
     setLoading(true);
@@ -74,7 +91,7 @@ export function ArchivePage() {
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  const items = useMemo<ArchiveItem[]>(() => {
+  const allItems = useMemo<ArchiveItem[]>(() => {
     const transcriptionItems = transcriptions.map((item) => ({
       id: item.id,
       type: "transcription" as const,
@@ -84,6 +101,10 @@ export function ArchivePage() {
       detail: `${item.is_video ? "Video" : "Audio"} · ${item.result.language || "Auto"} · ${item.time_taken}s`,
       hasSubtitles: item.result.segments.length > 0,
       hasAudio: false,
+      text: [
+        item.result.text,
+        ...Object.values(item.translations || {}).map((t) => t.text),
+      ].join("\n"),
     }));
 
     const ttsItems = ttsResults.map((item) => ({
@@ -95,20 +116,27 @@ export function ArchivePage() {
       detail: `${item.voice} · ${item.duration.toFixed(2)}s · ${item.language || "Auto"}`,
       hasSubtitles: false,
       hasAudio: Boolean(item.has_audio),
+      text: item.text,
     }));
 
-    return [...transcriptionItems, ...ttsItems]
-      .filter((item) => filter === "all" || item.type === filter)
-      .filter((item) => {
-        const haystack =
-          `${item.name} ${item.model} ${item.detail}`.toLowerCase();
-        return haystack.includes(query.toLowerCase());
-      })
-      .sort(
-        (a, b) =>
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-      );
-  }, [filter, query, transcriptions, ttsResults]);
+    return [...transcriptionItems, ...ttsItems].sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+  }, [transcriptions, ttsResults]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const items = useMemo(
+    () =>
+      allItems
+        .filter((item) => filter === "all" || item.type === filter)
+        .filter((item) =>
+          `${item.name} ${item.model} ${item.detail}\n${item.text}`
+            .toLowerCase()
+            .includes(normalizedQuery),
+        ),
+    [allItems, filter, normalizedQuery],
+  );
 
   const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
   const safeCurrentPage = Math.min(currentPage, totalPages);
@@ -124,7 +152,16 @@ export function ArchivePage() {
   }, [totalPages]);
 
   const handleDelete = async (item: ArchiveItem) => {
-    if (!window.confirm(`Delete ${item.name}?`)) return;
+    const confirmed = await confirm({
+      title: `Delete "${item.name}"?`,
+      message:
+        item.type === "transcription"
+          ? "This removes the transcript, its translations, subtitles, renders and the source media. It cannot be undone."
+          : "This removes the text and its audio. It cannot be undone.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!confirmed) return;
     try {
       if (item.type === "transcription") {
         await api.deleteTranscription(item.id);
@@ -132,6 +169,7 @@ export function ArchivePage() {
         if (playingTtsId === item.id) setPlayingTtsId(null);
         await api.deleteTTSResult(item.id);
       }
+      notify(`Deleted "${item.name}"`);
       await loadArchive();
     } catch (err) {
       setError(
@@ -199,7 +237,7 @@ export function ArchivePage() {
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Filename, model, text..."
+            placeholder="Filename, model or words in the transcript"
           />
         </label>
         <button
@@ -236,6 +274,13 @@ export function ArchivePage() {
                   <div>
                     <strong>{item.name}</strong>
                     <small>{item.detail}</small>
+                    {normalizedQuery &&
+                      !item.name.toLowerCase().includes(normalizedQuery) &&
+                      matchSnippet(item.text, normalizedQuery) && (
+                        <small className="archive-snippet">
+                          {matchSnippet(item.text, normalizedQuery)}
+                        </small>
+                      )}
                     {item.type === "tts" && playingTtsId === item.id && (
                       <audio
                         className="archive-audio"

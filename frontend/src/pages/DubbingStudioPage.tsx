@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import * as api from "../api/client";
+import { useFeedback } from "../components/feedback/Feedback";
 import { TranscriptionInfo } from "../types";
 import {
+  copyText,
   describeCutLines,
   describeFit,
   downloadBlob,
@@ -122,6 +124,7 @@ export function DubbingStudioPage() {
   const [replaceOriginalAudio, setReplaceOriginalAudio] = useState(false);
   const [generatingTrackAudio, setGeneratingTrackAudio] = useState(false);
   const blobUrlRef = useRef<string | null>(null);
+  const { notify } = useFeedback();
 
   const clearBlobPreview = useCallback(() => {
     if (blobUrlRef.current) {
@@ -729,7 +732,14 @@ export function DubbingStudioPage() {
               <button
                 className="studio-button ghost small"
                 type="button"
-                onClick={() => navigator.clipboard.writeText(preview)}
+                onClick={async () =>
+                  (await copyText(preview))
+                    ? notify(`${subtitleFormat.toUpperCase()} copied`)
+                    : notify(
+                        "Could not copy. Select the text and copy it manually.",
+                        "error",
+                      )
+                }
               >
                 Copy
               </button>

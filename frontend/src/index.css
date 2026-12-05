@@ -165,7 +165,6 @@ a {
 .archive-table,
 .time-ruler,
 .segment-strip,
-.queue-item span,
 .drop-zone small,
 .project-row p,
 .voice-card {
@@ -366,7 +365,6 @@ a {
 
 .button-row,
 .card-header,
-.speaker-row,
 .archive-actions {
   display: flex;
   align-items: center;
@@ -680,8 +678,90 @@ option {
   border-color: var(--lime);
 }
 
+.studio-button.danger {
+  color: #2b0003;
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
 .studio-button.full {
   width: 100%;
+}
+
+.confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 24px;
+  color: var(--text);
+  background: var(--surface-low);
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+
+.confirm-dialog::backdrop {
+  background: rgba(2, 8, 9, 0.7);
+  backdrop-filter: blur(2px);
+}
+
+.confirm-dialog h2 {
+  margin: 0;
+  color: #fff;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog p {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+
+.confirm-dialog .button-row {
+  justify-content: flex-end;
+  margin-top: 22px;
+}
+
+.toast-stack {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 50;
+  display: grid;
+  gap: 10px;
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  color: var(--text);
+  background: var(--surface-mid);
+  border: 1px solid var(--border-bright);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+}
+
+.toast.error {
+  border-left-color: var(--danger);
+}
+
+.toast span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.toast button {
+  padding: 0 4px;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
 }
 
 .studio-button.small {
@@ -718,30 +798,31 @@ option {
   background: linear-gradient(90deg, var(--primary-strong), var(--primary));
 }
 
-.meter.cyan span {
-  background: var(--cyan);
+/* No progress is reported, so the bar only shows that work is happening. */
+.meter.indeterminate span {
+  width: 35%;
+  animation: meter-sweep 1.4s ease-in-out infinite;
 }
 
-.meter.lime span {
-  background: var(--lime);
+@keyframes meter-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
 }
 
-.queue-item {
-  padding: 14px;
-  margin-top: 14px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 6px;
+@media (prefers-reduced-motion: reduce) {
+  .meter.indeterminate span {
+    width: 100%;
+    animation: none;
+    opacity: 0.5;
+  }
 }
 
-.queue-item strong {
-  display: block;
-  color: #fff;
-}
-
-.queue-item span {
-  display: block;
-  color: var(--muted-soft);
+.glass-card .engine-summary {
+  margin-top: 16px;
   font-size: 12px;
 }
 
@@ -1254,6 +1335,8 @@ label {
   margin-top: 18px;
   overflow: auto;
   padding-right: 6px;
+  /* Rows measure their offset from this panel when auto-scrolling. */
+  position: relative;
 }
 
 .transcript-segment {
@@ -1280,23 +1363,41 @@ label {
   border-left-color: var(--primary);
 }
 
-.speaker-row {
-  gap: 8px;
-  margin-bottom: 8px;
+.transcript-segment.seekable {
+  cursor: pointer;
 }
 
-.speaker-row span {
-  color: var(--lime);
-  font-weight: 900;
-  text-transform: uppercase;
+.transcript-segment.seekable:hover:not(.active) > div {
+  background: rgba(255, 255, 255, 0.03);
 }
 
-.speaker-row small {
-  padding: 2px 6px;
-  color: var(--cyan);
-  background: rgba(0, 154, 218, 0.18);
-  border-radius: 4px;
-  text-transform: uppercase;
+.segment-time {
+  align-self: start;
+  padding: 0;
+  color: var(--muted-soft);
+  background: none;
+  border: 0;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.segment-time:hover,
+.transcript-segment.active .segment-time {
+  color: var(--primary);
+}
+
+.segment-time:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.field-note {
+  margin: 0;
+  color: var(--muted-soft);
+  font-size: 13px;
 }
 
 .transcript-segment p {
@@ -1789,6 +1890,12 @@ input[type="range"] {
   margin-top: 3px;
   color: var(--muted-soft);
   overflow-wrap: anywhere;
+}
+
+.archive-name .archive-snippet {
+  margin-top: 4px;
+  color: var(--cyan);
+  font-style: italic;
 }
 
 .archive-audio {

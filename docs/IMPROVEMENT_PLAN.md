@@ -2,10 +2,10 @@
 
 Review date: 2026-11-26, last updated 2026-12-04. Scope: everything under `app/`, `frontend/src/`, `tests/`, and the tooling config.
 
-**Status on 2026-12-04.** All ten critical findings (C1–C10) are fixed, and so are the Phase 0 quick wins and dead-code cleanup. What is still open:
+**Status on 2026-12-04.** All ten critical findings (C1–C10) are fixed, and so are the Phase 0 quick wins, the dead-code cleanup and the frontend fixes that need no new backend. What is still open:
 
 - **Backend foundations (3.1–3.5):** the job queue with progress events, model unloading, a retention policy for renders, Alembic migrations, the `/config`, `/storage` and segment `PATCH` endpoints, pagination, response models, upload probing, parallel or cached dub synthesis, and the translation features in 3.3.
-- **Frontend (section 4):** splitting the two large pages and the CSS, one catalog source, TanStack Query, an editable transcript, real progress, waveform and timeline, and the Studio items in 4.4 and 4.5.
+- **Frontend (section 4):** splitting the two large pages and the CSS, one catalog source, TanStack Query, an editable transcript, real job progress, a real waveform and timeline, the Studio items in 4.4, per-panel errors, and the accessibility items in 4.5.
 - **Delivery (section 5):** CI, a Dockerfile for the app, frontend tests, pinned versions, a license, and a full README tree update.
 
 Section 8 logs each fix with its verification.
@@ -316,21 +316,21 @@ Callers compute `room_ms` as the next segment's start minus this segment's start
 Today the transcript cannot be edited, even though the screen is called Live Editor.
 
 - Inline-edit segment text, start and end. Split and merge segments. Undo and redo. Save with the new PATCH endpoint.
-- Click a segment to seek the player. Highlight the active segment from `currentTime`. Today `index === 1` is always highlighted.
-- Remove the hard-coded "Speaker_01" and "Introduction" labels until diarization exists (see 6).
-- When a project opens from Archive, load the source media from `/transcription/{id}/source`. The endpoint exists, but the editor shows no media.
-- Warn before the 4,000-character cut in "Run Dubbing Pass", or chunk the text automatically.
+- **Done 2026-12-04.** Click a segment to seek the player. Highlight the active segment from `currentTime`. Today `index === 1` is always highlighted.
+- **Done 2026-12-04.** Remove the hard-coded "Speaker_01" and "Introduction" labels until diarization exists (see 6).
+- **Done 2026-12-04.** When a project opens from Archive, load the source media from `/transcription/{id}/source`. The endpoint exists, but the editor shows no media.
+- **Done 2026-12-04, as a warning.** Warn before the 4,000-character cut in "Run Dubbing Pass", or chunk the text automatically. The limit is now the API's own 5,000 characters, cut on a word boundary.
 
 ### 4.3 Replace fake UI signals with real data
 
 | Fake element | Replace with |
 |--------------|--------------|
-| Random progress bar during transcription | Job progress from Server-Sent Events |
+| Random progress bar during transcription | Job progress from Server-Sent Events. *Until the job queue exists: since 2026-12-04, an indeterminate bar with the elapsed time.* |
 | Decorative waveform in Live Editor and Studio timeline | Real waveform from wavesurfer.js or server-computed peaks |
 | Fixed 00:00–00:40 timeline ruler, first 8 segments only | Scaled ruler from media duration, all segments as blocks, zoom and scroll |
-| Dashboard "AI Processing Queue" meters | Live job list with status |
-| Dashboard storage meters (count × 8%) | Real disk use per folder from a `/api/v1/storage` endpoint |
-| "Completed" badge on every row | Actual job status, including failed |
+| Dashboard "AI Processing Queue" meters | Live job list with status. *Until then: since 2026-12-04, an "AI Engines" card with Ready or Needs setup per engine, from `/health`.* |
+| Dashboard storage meters (count × 8%) | Real disk use per folder from a `/api/v1/storage` endpoint. *Since 2026-12-04: real library figures (transcriptions, translations, renders, uploaded source size, generated speech). Disk use per folder still needs the endpoint.* |
+| "Completed" badge on every row | Actual job status, including failed. *Since 2026-12-04: how far each project got (Transcribed, Translated, renders; Audio saved or No audio). Failed jobs need the job queue, since they are not saved today.* |
 
 ### 4.4 Dubbing Studio
 
@@ -341,11 +341,11 @@ Today the transcript cannot be edited, even though the screen is called Live Edi
 
 ### 4.5 UX polish
 
-- Replace `window.confirm` with an in-app confirm dialog. Add toasts for success, copy-to-clipboard and errors.
-- Handle clipboard failures, since `navigator.clipboard` rejects outside secure contexts.
+- **Done 2026-12-04.** Replace `window.confirm` with an in-app confirm dialog. Add toasts for success, copy-to-clipboard and errors.
+- **Done 2026-12-04.** Handle clipboard failures, since `navigator.clipboard` rejects outside secure contexts.
 - Use a per-panel error state instead of one shared error string.
 - Accessibility: use real icons with labels instead of "DB" and "LE" glyph text, check focus styles and colour contrast, and add keyboard shortcuts for the editor (play/pause, next segment, split).
-- Make the archive search also match transcript text, not only filename and model.
+- **Done 2026-12-04.** Make the archive search also match transcript text, not only filename and model.
 
 ---
 
@@ -936,3 +936,63 @@ The tests ran in a throwaway venv with only the light dependencies. This checkou
 - **The license is still a placeholder.** Choosing one is the owner's decision.
 - **Dubbing a Chinese original track** still synthesizes with Supertonic's unknown-language fallback, as before. Only translated audio refuses subtitle-only languages.
 - **The TTS page keeps its own language labels**, a fifth copy of the catalog. One source of truth is still item 4.1.
+
+### 2026-12-04: frontend fixes that need no new backend
+
+**Summary.** The fake progress, highlights, labels, meters and badges were replaced with real information. The Live Editor plays an Archive project's media, and clicking a line plays from there. Deletes ask in an in-app dialog, results show as toasts, copying works on plain-HTTP addresses, and the Archive search finds words in transcripts. Nothing is committed yet.
+
+#### Shared feedback
+
+- New [components/feedback/Feedback.tsx](../frontend/src/components/feedback/Feedback.tsx). `<FeedbackProvider>` wraps the app in [App.tsx](../frontend/src/App.tsx), and `useFeedback()` gives every page two functions:
+  - `confirm(options)`, which returns a promise and opens a native modal `<dialog>`. The dialog traps focus, closes on Escape and dims the page. Focus starts on Cancel, and a destructive choice is styled as such.
+  - `notify(message, tone)`, which shows a toast in a polite live region. Success toasts last 3.5 s and errors 7 s. At most four are shown, and each can be dismissed.
+- New `copyText()` in [pageUtils.ts](../frontend/src/pages/pageUtils.ts). It uses `navigator.clipboard` where the browser allows it, and falls back to the older copy command elsewhere, for example when the app is opened by LAN IP over HTTP. It returns whether the copy worked, and the page shows a success or failure toast.
+
+#### Live Editor ([LiveEditorPage.tsx](../frontend/src/pages/LiveEditorPage.tsx))
+
+| Before | Now |
+|--------|-----|
+| A progress bar that grew at random up to 92% | An indeterminate bar and "Transcribing for 00:12", since the request reports no progress. It respects reduced-motion settings. |
+| The second segment always highlighted | The segment under the playhead is highlighted, for the original and every translation. The panel scrolls itself to keep it in view during playback, without scrolling the page. |
+| Segments could not be clicked | Clicking a line plays from its start. Each time stamp is also a button, for keyboard users. Selecting text to copy does not move the player. |
+| "Speaker_01" and "Introduction" on every line | Removed until diarization exists. |
+| No media for a project opened from the Archive | Its stored source plays, with video or audio chosen from the record. If the source is gone from storage, the picker says so. |
+| "Run Dubbing Pass" silently cut the text at 4,000 characters | A note under the controls shows the length. The button asks before speaking only the first 5,000 characters, the API's limit, and cuts on a word boundary. |
+| Copy Text failed silently outside secure contexts | Uses `copyText()` with a toast. |
+
+#### Dashboard ([DashboardPage.tsx](../frontend/src/pages/DashboardPage.tsx))
+
+- **Status badges.** "Completed" on every row is replaced by how far the project got: renders, "Translated (n)" or "Transcribed", and "Audio saved" or "No audio" for TTS results.
+- **Library & Usage.** The meters at count × 8% are replaced by real figures: transcriptions, translations, rendered videos, the total size of uploaded source media, and generated speech as clips and total length.
+- **AI Engines.** The "AI Processing Queue", whose meters were always full, became a card with one row per engine: speech recognition, translation, voice synthesis, FFmpeg, and archive and storage. Each row is Ready or Needs setup, from the `/health` checks, and the card links to AI Status.
+
+#### Archive ([ArchivePage.tsx](../frontend/src/pages/ArchivePage.tsx)) and Studio
+
+- Delete uses the confirm dialog. The dialog says what is removed, for example "the transcript, its translations, subtitles, renders and the source media". A toast confirms the delete.
+- Search also matches the transcript, every translation and the full TTS text. When the match is in the text and not the name, the row shows an excerpt around it. The list of all items is now built once per load instead of on every keystroke.
+- The Studio's subtitle preview Copy button uses `copyText()` with a toast.
+
+#### CSS ([index.css](../frontend/src/index.css))
+
+- Added styles for the dialog, toasts, the danger button, the indeterminate bar, clickable segments and time buttons, the long-text note, the Archive excerpt, and the engine summary.
+- Removed the speaker row, queue item and coloured meter rules, which nothing uses anymore.
+
+#### Verification
+
+| Check | Result |
+|-------|--------|
+| `tsc --noEmit`, `npm run lint` (hooks rule on, zero warnings), Prettier, `vite build` | Pass |
+| Browser run in Microsoft Edge (Playwright), against the real backend with local storage, SQLite and one seeded project with a 6 s tone and three timed lines | 26 checks passed, with no console errors |
+| Dashboard | No "Completed" badge; the real stage badge; five engine rows; the uploaded size shown |
+| Live Editor | The Archive project's source loads; no speaker labels; nothing highlighted before playback; clicking the third line seeks to 4.00 s and highlights it; the time button seeks from the keyboard; Copy Text shows a toast and the clipboard holds the transcript |
+| Archive | Searching a word from the transcript shows the row and an excerpt; a non-matching word hides it; Delete opens the dialog with focus on Cancel; Escape keeps the item; confirming deletes it and shows a toast |
+| Progress, with the transcription request held for 2.5 s | The indeterminate bar and "Transcribing for 00:01" appear with no percentage, and disappear when the result arrives |
+| Long transcript, 6,499 characters | The note shows; the dialog asks first; Cancel sends nothing; confirming sends 4,999 characters, ending on a whole word |
+
+No backend files changed, so the backend tests were not rerun.
+
+#### Known limitations
+
+- **Still open in section 4:** the decorative waveforms, the Studio's fixed timeline, real job progress and failed-job status, which need the job queue, disk use per folder, which needs a `/storage` endpoint, per-panel errors, and the accessibility items.
+- **Errors are still banners.** Toasts are used for results and copying. Errors stay in each page's banner until per-panel errors (4.5) are done.
+- **The dubbing pass still speaks one chunk.** Automatic chunking would need the audio of several requests joined in the browser; the Dubbing Studio already renders whole transcripts.

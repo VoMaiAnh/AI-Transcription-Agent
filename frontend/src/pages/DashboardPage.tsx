@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import * as api from "../api/client";
 import { HealthResponse, TranscriptionInfo, TTSCacheEntry } from "../types";
-import { formatDate } from "./pageUtils";
+import { formatDate, formatFileSize, formatTime } from "./pageUtils";
 
 type DashboardItem = {
   id: string;
@@ -11,7 +11,26 @@ type DashboardItem = {
   model: string;
   createdAt: string;
   language?: string | null;
+  /** How far the project got, from what is saved on it. */
+  stage: string;
 };
+
+/** Health checks grouped into the engines the app is built on. */
+const ENGINES: { label: string; checks: string[] }[] = [
+  { label: "Speech recognition", checks: ["whisper", "parakeet"] },
+  { label: "Translation", checks: ["translation"] },
+  { label: "Voice synthesis", checks: ["supertonic"] },
+  { label: "Media processing (FFmpeg)", checks: ["ffmpeg"] },
+  { label: "Archive and storage", checks: ["database", "storage"] },
+];
+
+function transcriptionStage(item: TranscriptionInfo): string {
+  const renders = Object.keys(item.media_paths || {}).length;
+  if (renders > 0) return `${renders} ${renders === 1 ? "render" : "renders"}`;
+  const translations = Object.keys(item.translations || {}).length;
+  if (translations > 0) return `Translated (${translations})`;
+  return "Transcribed";
+}
 
 export function DashboardPage() {
   const [transcriptions, setTranscriptions] = useState<TranscriptionInfo[]>([]);
@@ -62,6 +81,7 @@ export function DashboardPage() {
       model: item.model_used,
       createdAt: item.created_at,
       language: item.result.language,
+      stage: transcriptionStage(item),
     }));
 
     const ttsItems = ttsResults.map((item) => ({
@@ -71,6 +91,7 @@ export function DashboardPage() {
       model: item.model,
       createdAt: item.created_at,
       language: item.language,
+      stage: item.has_audio ? "Audio saved" : "No audio",
     }));
 
     return [...transcriptionItems, ...ttsItems]
@@ -89,6 +110,28 @@ export function DashboardPage() {
     });
     return Array.from(counts.entries()).slice(0, 4);
   }, [transcriptions]);
+
+  const usage = useMemo(
+    () => ({
+      sourceBytes: transcriptions.reduce(
+        (total, item) => total + (item.source_size || 0),
+        0,
+      ),
+      renders: transcriptions.reduce(
+        (total, item) => total + Object.keys(item.media_paths || {}).length,
+        0,
+      ),
+      translations: transcriptions.reduce(
+        (total, item) => total + Object.keys(item.translations || {}).length,
+        0,
+      ),
+      speechSeconds: ttsResults.reduce(
+        (total, item) => total + (item.duration || 0),
+        0,
+      ),
+    }),
+    [transcriptions, ttsResults],
+  );
 
   return (
     <div className="dashboard-page">
@@ -137,7 +180,7 @@ export function DashboardPage() {
                     </p>
                   </div>
                   <div className="row-meta">
-                    <span className="badge success">Completed</span>
+                    <span className="badge">{item.stage}</span>
                     <span>{formatDate(item.createdAt)}</span>
                   </div>
                 </article>
@@ -160,50 +203,66 @@ export function DashboardPage() {
         </div>
 
         <div className="glass-card usage-card">
-          <h2>Storage & Usage</h2>
+          <h2>Library & Usage</h2>
           <div className="metric-row">
             <span>Transcriptions</span>
             <strong>{transcriptions.length}</strong>
           </div>
-          <div className="meter">
-            <span
-              style={{ width: `${Math.min(transcriptions.length * 8, 100)}%` }}
-            />
+          <div className="metric-row">
+            <span>Translations</span>
+            <strong>{usage.translations}</strong>
           </div>
           <div className="metric-row">
-            <span>TTS Results</span>
-            <strong>{ttsResults.length}</strong>
+            <span>Rendered videos</span>
+            <strong>{usage.renders}</strong>
           </div>
-          <div className="meter cyan">
-            <span
-              style={{ width: `${Math.min(ttsResults.length * 8, 100)}%` }}
-            />
+          <div className="metric-row">
+            <span>Uploaded source media</span>
+            <strong>{formatFileSize(usage.sourceBytes)}</strong>
+          </div>
+          <div className="metric-row">
+            <span>Speech generated</span>
+            <strong>
+              {ttsResults.length} clips · {formatTime(usage.speechSeconds)}
+            </strong>
           </div>
         </div>
 
         <div className="glass-card queue-card">
           <div className="card-header">
-            <h2>AI Processing Queue</h2>
-            <span className="badge">{loading ? "Loading" : "Ready"}</span>
+            <h2>AI Engines</h2>
+            <Link to="/status">Details</Link>
           </div>
-          <div className="queue-item">
-            <strong>Speech Recognition</strong>
-            <span>
-              {health?.stt.available_models.length || 0} models available
-            </span>
-            <div className="meter">
-              <span style={{ width: health ? "100%" : "35%" }} />
-            </div>
-          </div>
-          <div className="queue-item">
-            <strong>Voice Synthesis</strong>
-            <span>
-              {health?.tts.available_models.length || 0} models available
-            </span>
-            <div className="meter lime">
-              <span style={{ width: health ? "100%" : "25%" }} />
-            </div>
-          </div>
+          {health?.checks ? (
+            ENGINES.map((engine) => {
+              const results = engine.checks
+                .map((name) => health.checks?.[name])
+                .filter((ok): ok is boolean => ok !== undefined);
+              const ready = results.length > 0 && results.every(Boolean);
+              return (
+                <div className="metric-row" key={engine.label}>
+                  <span>{engine.label}</span>
+                  <span className={`badge ${ready ? "success" : "danger"}`}>
+                    {ready ? "Ready" : "Needs setup"}
+                  </span>
+                </div>
+              );
+            })
+          ) : (
+            <p>
+              {loading
+                ? "Checking engines..."
+                : "The backend did not report its engines."}
+            </p>
+          )}
+          {health && (
+            <p className="engine-summary">
+              {health.stt.available_models.length} speech models ·{" "}
+              {health.tts.available_models.length} voice model
+              {health.tts.available_models.length === 1 ? "" : "s"} · running on{" "}
+              {health.device.toUpperCase()}
+            </p>
+          )}
         </div>
 
         <div className="glass-card language-card">

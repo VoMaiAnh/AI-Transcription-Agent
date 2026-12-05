@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import * as api from "../api/client";
+import { useFeedback } from "../components/feedback/Feedback";
 import {
   TranscriptionResponse,
   TranscriptionSegment,
@@ -12,6 +13,7 @@ import {
 } from "../types";
 import {
   ALLOWED_MEDIA_EXTENSIONS,
+  copyText,
   describeCutLines,
   describeFit,
   downloadBlob,
@@ -201,6 +203,17 @@ const TRANSCRIPTION_LANGUAGES = [
   { code: "ru", label: "Russian", parakeet: true },
 ];
 
+// The TTS route accepts at most this many characters per request.
+const TTS_TEXT_LIMIT = 5000;
+
+/** The first ``limit`` characters of ``text``, ending on a word boundary. */
+function clipText(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const clipped = text.slice(0, limit);
+  const lastSpace = clipped.lastIndexOf(" ");
+  return lastSpace > limit * 0.8 ? clipped.slice(0, lastSpace) : clipped;
+}
+
 // One shared empty list, so memoized values that depend on the segments do not
 // change on every render.
 const NO_SEGMENTS: TranscriptionSegment[] = [];
@@ -223,7 +236,7 @@ export function LiveEditorPage() {
   const [model, setModel] = useState("whisper-base");
   const [task, setTask] = useState<"transcribe" | "translate">("transcribe");
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [result, setResult] = useState<TranscriptionResponse | null>(null);
   const [translations, setTranslations] = useState<
     Record<string, TranslationResult>
@@ -254,9 +267,14 @@ export function LiveEditorPage() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [mediaPlaying, setMediaPlaying] = useState(false);
+  const [playbackTime, setPlaybackTime] = useState<number | null>(null);
+  const [sourceMissing, setSourceMissing] = useState(false);
+  const { confirm, notify } = useFeedback();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaAudioRef = useRef<HTMLAudioElement>(null);
+  const mediaVideoRef = useRef<HTMLVideoElement>(null);
+  const transcriptScrollRef = useRef<HTMLDivElement>(null);
 
   const selectedTtsModel = useMemo(
     () => ttsModels.find((item) => item.id === ttsModel),
@@ -306,6 +324,22 @@ export function LiveEditorPage() {
     return null;
   }, [file]);
 
+  // An uploaded file plays from memory; a project opened from the Archive
+  // plays its stored source media.
+  const previewUrl = file
+    ? mediaUrl
+    : result && !sourceMissing
+      ? api.getTranscriptionSourceUrl(result.transcription_id)
+      : null;
+  const previewKind = file
+    ? fileKind
+    : result
+      ? result.is_video
+        ? "video"
+        : "audio"
+      : null;
+  const transcribing = loading && file !== null;
+
   useEffect(() => {
     let mounted = true;
 
@@ -354,6 +388,7 @@ export function LiveEditorPage() {
       setLoading(true);
       setError(null);
       setFile(null);
+      setSourceMissing(false);
 
       try {
         const item = await api.getTranscription(existingTranscriptionId);
@@ -407,6 +442,23 @@ export function LiveEditorPage() {
       URL.revokeObjectURL(nextMediaUrl);
     };
   }, [file]);
+
+  // Elapsed time while transcribing. The request reports no progress, so the
+  // page shows how long it has been running instead of a made-up percentage.
+  useEffect(() => {
+    if (!transcribing) return;
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [transcribing]);
+
+  useEffect(() => {
+    setPlaybackTime(null);
+    setMediaPlaying(false);
+  }, [previewUrl]);
 
   useEffect(() => {
     if (selectedTtsModel?.languages?.[0]) {
@@ -467,11 +519,6 @@ export function LiveEditorPage() {
     setLoading(true);
     setError(null);
     setResult(null);
-    setProgress(0);
-
-    const progressTimer = window.setInterval(() => {
-      setProgress((current) => Math.min(current + Math.random() * 12, 92));
-    }, 350);
 
     try {
       const response = await api.transcribeFile(file, {
@@ -483,11 +530,9 @@ export function LiveEditorPage() {
       setTranslations({});
       setTranscriptView("original");
       setTranslatedAudioUrl(null);
-      setProgress(100);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Transcription failed");
     } finally {
-      window.clearInterval(progressTimer);
       setLoading(false);
     }
   };
@@ -606,18 +651,30 @@ export function LiveEditorPage() {
     }
 
     const text = activeTranscriptText.trim();
+    if (text.length > TTS_TEXT_LIMIT) {
+      const proceed = await confirm({
+        title: `Speak only the first ${TTS_TEXT_LIMIT.toLocaleString()} characters?`,
+        message: `This transcript has ${text.length.toLocaleString()} characters, and one speech pass takes at most ${TTS_TEXT_LIMIT.toLocaleString()}. For timed audio of the whole transcript, render a dub in the Dubbing Studio.`,
+        confirmLabel: "Speak the first part",
+      });
+      if (!proceed) return;
+    }
+
     setSynthesizing(true);
     setError(null);
 
     try {
-      const { audioBlob } = await api.synthesizeSpeech(text.slice(0, 4000), {
-        model: ttsModel,
-        voice: supportsVoicePresets ? voice : "",
-        speed,
-        pitch: 1,
-        language: activeTranslation?.language || ttsLanguage,
-        output_format: "wav",
-      });
+      const { audioBlob } = await api.synthesizeSpeech(
+        clipText(text, TTS_TEXT_LIMIT),
+        {
+          model: ttsModel,
+          voice: supportsVoicePresets ? voice : "",
+          speed,
+          pitch: 1,
+          language: activeTranslation?.language || ttsLanguage,
+          output_format: "wav",
+        },
+      );
       if (audioUrl) URL.revokeObjectURL(audioUrl);
       setAudioUrl(URL.createObjectURL(audioBlob));
     } catch (err) {
@@ -633,7 +690,6 @@ export function LiveEditorPage() {
     setTranslations({});
     setTranscriptView("original");
     setError(null);
-    setProgress(0);
     setAudioUrl(null);
     setTranslatedAudioUrl(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -672,6 +728,77 @@ export function LiveEditorPage() {
     ];
   }, [activeTranscriptText, segments]);
 
+  // The segment under the playhead. Translations keep the original timing, so
+  // this works for every track.
+  const activeSegmentId = useMemo(() => {
+    if (playbackTime === null) return null;
+    const playing = segments.find(
+      (segment) => playbackTime >= segment.start && playbackTime < segment.end,
+    );
+    return playing ? playing.id : null;
+  }, [playbackTime, segments]);
+
+  // Keep the playing segment visible inside the transcript panel without
+  // scrolling the page itself.
+  useEffect(() => {
+    if (activeSegmentId === null || !mediaPlaying) return;
+    const container = transcriptScrollRef.current;
+    const row = container?.querySelector<HTMLElement>(
+      `[data-segment-id="${activeSegmentId}"]`,
+    );
+    if (!container || !row) return;
+    const top = row.offsetTop;
+    const bottom = top + row.offsetHeight;
+    if (
+      top < container.scrollTop ||
+      bottom > container.scrollTop + container.clientHeight
+    ) {
+      container.scrollTo({
+        top: top - container.clientHeight / 3,
+        behavior: "smooth",
+      });
+    }
+  }, [activeSegmentId, mediaPlaying]);
+
+  const canSeek = Boolean(previewUrl);
+
+  const seekTo = (seconds: number) => {
+    const player = mediaVideoRef.current || mediaAudioRef.current;
+    if (!player) return;
+    player.currentTime = seconds;
+    setPlaybackTime(seconds);
+    player.play().catch(() => {
+      // Autoplay can be refused; the playhead still moved.
+    });
+  };
+
+  const handleSegmentClick = (start: number | null) => {
+    // Selecting text to copy should not jump the player.
+    if (start === null || window.getSelection()?.toString()) return;
+    seekTo(start);
+  };
+
+  const handleCopyTranscript = async () => {
+    if (await copyText(activeTranscriptText)) {
+      notify("Transcript copied");
+    } else {
+      notify("Could not copy. Select the text and copy it manually.", "error");
+    }
+  };
+
+  const playerEvents = {
+    onPlay: () => setMediaPlaying(true),
+    onPause: () => setMediaPlaying(false),
+    onEnded: () => setMediaPlaying(false),
+    onTimeUpdate: (event: React.SyntheticEvent<HTMLMediaElement>) =>
+      setPlaybackTime(event.currentTarget.currentTime),
+    onSeeked: (event: React.SyntheticEvent<HTMLMediaElement>) =>
+      setPlaybackTime(event.currentTarget.currentTime),
+    onError: () => {
+      if (!file) setSourceMissing(true);
+    },
+  };
+
   return (
     <div className="studio-grid editor-grid">
       <section className="stage-column">
@@ -685,7 +812,7 @@ export function LiveEditorPage() {
             </span>
           </div>
 
-          <div className={`drop-zone ${mediaUrl ? "has-preview" : ""}`}>
+          <div className={`drop-zone ${previewUrl ? "has-preview" : ""}`}>
             <input
               id="live-editor-file"
               ref={fileInputRef}
@@ -694,15 +821,17 @@ export function LiveEditorPage() {
               onChange={handleFileChange}
               disabled={loading}
             />
-            {mediaUrl && fileKind === "video" && (
+            {previewUrl && previewKind === "video" && (
               <video
+                ref={mediaVideoRef}
                 className="drop-media-video"
-                src={mediaUrl}
+                src={previewUrl}
                 controls
                 preload="metadata"
+                {...playerEvents}
               />
             )}
-            {mediaUrl && fileKind === "audio" && (
+            {previewUrl && previewKind === "audio" && (
               <div className="audio-wave-preview">
                 <button
                   type="button"
@@ -721,11 +850,9 @@ export function LiveEditorPage() {
                 </div>
                 <audio
                   ref={mediaAudioRef}
-                  src={mediaUrl}
+                  src={previewUrl}
                   preload="metadata"
-                  onPause={() => setMediaPlaying(false)}
-                  onPlay={() => setMediaPlaying(true)}
-                  onEnded={() => setMediaPlaying(false)}
+                  {...playerEvents}
                 />
               </div>
             )}
@@ -739,7 +866,9 @@ export function LiveEditorPage() {
                 {file
                   ? formatFileSize(file.size)
                   : result
-                    ? "Opened from Archive. Select a file to run a new transcription."
+                    ? sourceMissing
+                      ? "The source media is no longer in storage. Select a file to run a new transcription."
+                      : "Opened from Archive. Select a file to run a new transcription."
                     : "MP3, WAV, MP4, MOV, MKV, WEBM up to 50 MB"}
               </small>
             </label>
@@ -803,12 +932,15 @@ export function LiveEditorPage() {
             </label>
           </div>
 
-          {loading && (
-            <div className="progress-block">
-              <div className="meter">
-                <span style={{ width: `${progress}%` }} />
+          {transcribing && (
+            <div className="progress-block" role="status">
+              <div className="meter indeterminate">
+                <span />
               </div>
-              <small>Processing media... {Math.round(progress)}%</small>
+              <small>
+                Transcribing for {formatTime(elapsedSeconds)}. Long files can
+                take several minutes; keep this page open.
+              </small>
             </div>
           )}
 
@@ -868,7 +1000,7 @@ export function LiveEditorPage() {
               ))}
             </div>
           )}
-          <div className="transcript-scroll">
+          <div className="transcript-scroll" ref={transcriptScrollRef}>
             {transcriptItems.length === 0 ? (
               <div className="empty-panel">
                 {activeTranscriptText
@@ -876,25 +1008,42 @@ export function LiveEditorPage() {
                   : "Transcript segments will appear here after transcription."}
               </div>
             ) : (
-              transcriptItems.map((segment, index) => (
-                <article
-                  className={`transcript-segment ${index === 1 ? "active" : ""}`}
-                  key={segment.id}
-                >
-                  {typeof segment.start === "number" ? (
-                    <time>{formatTime(segment.start)}</time>
-                  ) : (
-                    <time>Final</time>
-                  )}
-                  <div>
-                    <div className="speaker-row">
-                      <span>Speaker_01</span>
-                      <small>{index === 0 ? "Introduction" : "Segment"}</small>
+              transcriptItems.map((segment) => {
+                const start =
+                  typeof segment.start === "number" ? segment.start : null;
+                const seekable = canSeek && start !== null;
+                return (
+                  <article
+                    className={`transcript-segment ${
+                      segment.id === activeSegmentId ? "active" : ""
+                    } ${seekable ? "seekable" : ""}`}
+                    key={segment.id}
+                    data-segment-id={segment.id}
+                    onClick={
+                      seekable ? () => handleSegmentClick(start) : undefined
+                    }
+                  >
+                    {canSeek && start !== null ? (
+                      <button
+                        type="button"
+                        className="segment-time"
+                        title="Play from here"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          seekTo(start);
+                        }}
+                      >
+                        {formatTime(start)}
+                      </button>
+                    ) : (
+                      <time>{start !== null ? formatTime(start) : "Full"}</time>
+                    )}
+                    <div>
+                      <p>{segment.text}</p>
                     </div>
-                    <p>{segment.text}</p>
-                  </div>
-                </article>
-              ))
+                  </article>
+                );
+              })
             )}
           </div>
           {result && (
@@ -902,9 +1051,7 @@ export function LiveEditorPage() {
               <button
                 className="studio-button ghost"
                 type="button"
-                onClick={() =>
-                  navigator.clipboard.writeText(activeTranscriptText)
-                }
+                onClick={handleCopyTranscript}
               >
                 Copy Text
               </button>
@@ -1107,6 +1254,13 @@ export function LiveEditorPage() {
               onChange={(event) => setSpeed(Number(event.target.value))}
             />
           </label>
+          {activeTranscriptText.trim().length > TTS_TEXT_LIMIT && (
+            <p className="field-note">
+              One pass speaks the first {TTS_TEXT_LIMIT.toLocaleString()} of{" "}
+              {activeTranscriptText.trim().length.toLocaleString()} characters.
+              Render a dub in the Dubbing Studio for the whole transcript.
+            </p>
+          )}
           <button
             className="studio-button lime"
             type="button"

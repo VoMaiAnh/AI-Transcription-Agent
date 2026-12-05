@@ -72,6 +72,39 @@ export function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * Copy text to the clipboard. Returns false when the browser refuses.
+ *
+ * navigator.clipboard only exists in secure contexts (HTTPS or localhost), so
+ * on a plain-HTTP address, such as the app opened by LAN IP, this falls back
+ * to the older copy command.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Permission denied or document not focused; try the fallback.
+  }
+
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(area);
+  }
+}
+
 export function validateMediaFile(file: File) {
   const ext = `.${file.name.split(".").pop()?.toLowerCase()}`;
   if (!ALLOWED_MEDIA_EXTENSIONS.includes(ext)) {
